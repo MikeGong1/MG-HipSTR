@@ -1,5 +1,8 @@
 cff-version: 1.2.0
-message: "Please cite this software and the original papers listed in the README."
+message: |
+  Please cite this software revision and the original research.
+  Willems et al. Genome-wide profiling of heritable and de novo STR variations. Nature Methods, 2017.
+  https://doi.org/10.1038/nmeth.4267
 type: software
 title: "MGHipSTR"
 authors:
