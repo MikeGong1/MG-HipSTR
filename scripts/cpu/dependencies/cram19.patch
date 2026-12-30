@@ -1,0 +1,95 @@
+--- a/lib/htslib/cram/cram_io.c
++++ b/lib/htslib/cram/cram_io.c
+@@ -45,6 +45,9 @@
+  */
+
+ #include <config.h>
++#if defined(__SSE2__)
++#include <emmintrin.h>
++#endif
+
+ #include <stdio.h>
+ #include <errno.h>
+@@ -539,6 +542,38 @@
+  * and cram_uncompress_block functions, which are the external interface.
+  */
+ char *zlib_mem_inflate(char *cdata, size_t csize, size_t *size) {
++#ifdef HAVE_LIBDEFLATE
++    // CRAI is a gzip stream, not a series of independent CRAM blocks.
++    // Decode the first gzip member, as the previous inflate loop did.
++    if (csize >= 18 && (unsigned char)cdata[0] == 31 &&
++        (unsigned char)cdata[1] == 139) {
++        const unsigned char *p = (const unsigned char *)cdata + csize - 4;
++        size_t capacity = (size_t)p[0] | ((size_t)p[1] << 8)
++                        | ((size_t)p[2] << 16) | ((size_t)p[3] << 24);
++        // An ISIZE at EOF can describe a different member. Bound the
++        // initial hint by compressed length and grow as needed.
++        if (!capacity || capacity > 16 * csize)
++            capacity = 4 * csize;
++        struct libdeflate_decompressor *z = libdeflate_alloc_decompressor();
++        if (!z) return NULL;
++        for (;;) {
++            char *out = malloc(capacity + 1);
++            if (!out) break;
++            enum libdeflate_result ret = libdeflate_gzip_decompress(
++                z, cdata, csize, out, capacity, size);
++            if (ret == LIBDEFLATE_SUCCESS) {
++                libdeflate_free_decompressor(z);
++                return out;
++            }
++            free(out);
++            if (ret != LIBDEFLATE_INSUFFICIENT_SPACE || capacity > (SIZE_MAX-1)/2)
++                break;
++            capacity *= 2;
++        }
++        libdeflate_free_decompressor(z);
++        return NULL;
++    }
++#endif
+     z_stream s;
+     unsigned char *data = NULL; /* Uncompressed output */
+     int data_alloc = 0;
+@@ -2372,10 +2407,43 @@
+         char *cp = seq;
+         char *cp_to;
+
++#if defined(__SSE2__)
++        // Read only complete vectors.  A boundary byte is interpreted by the
++        // scalar rule below.  Forward in-place stores never reach unread data.
++        for (i = j = 0; i < len;) {
++            if (len - i >= 16) {
++                __m128i b = _mm_loadu_si128((const __m128i *)(cp + i));
++                __m128i valid = _mm_and_si128(
++                    _mm_cmpgt_epi8(b, _mm_set1_epi8(' ')),
++                    _mm_cmplt_epi8(b, _mm_set1_epi8(127)));
++                unsigned invalid = _mm_movemask_epi8(valid) ^ 65535u;
++                __m128i lower = _mm_and_si128(
++                    _mm_cmpgt_epi8(b, _mm_set1_epi8('a' - 1)),
++                    _mm_cmplt_epi8(b, _mm_set1_epi8('z' + 1)));
++                b = _mm_sub_epi8(b, _mm_and_si128(lower, _mm_set1_epi8(32)));
++                if (!invalid) {
++                    _mm_storeu_si128((__m128i *)(cp + j), b);
++                    i += 16;
++                    j += 16;
++                    continue;
++                }
++                // Only copy the printable prefix, then skip one non-base.
++                int n = __builtin_ctz(invalid);
++                memcpy(cp + j, &b, n);
++                j += n;
++                i += n + 1;
++                continue;
++            }
++            if (cp[i] >= '!' && cp[i] <= '~')
++                cp[j++] = toupper_c(cp[i]);
++            ++i;
++        }
++#else
+         for (i = j = 0; i < len; i++) {
+             if (cp[i] >= '!' && cp[i] <= '~')
+                 cp[j++] = toupper_c(cp[i]);
+         }
++#endif
+         cp_to = cp+j;
+
+         if (cp_to - seq != end-start+1) {

@@ -945,7 +945,31 @@ int cram_uncompress_block(cram_block *b) {
         return 0;
 
     case GZIP:
+#ifdef HAVE_LIBDEFLATE
+        {
+            /* The CRAM block declares the output size. Keep the separate
+             * streaming decoder for CRAI, which has no such length. */
+            struct libdeflate_decompressor *decoder = libdeflate_alloc_decompressor();
+            if (!decoder) return -1;
+            uncomp = malloc(b->uncomp_size);
+            if (uncomp) {
+                /* inflateInit2(15 + 32) accepted both gzip and zlib framing. */
+                enum libdeflate_result ret = b->comp_size >= 2 &&
+                    b->data[0] == 0x1f && b->data[1] == 0x8b
+                    ? libdeflate_gzip_decompress(decoder, b->data, b->comp_size,
+                                                 uncomp, b->uncomp_size, &uncomp_size)
+                    : libdeflate_zlib_decompress(decoder, b->data, b->comp_size,
+                                                 uncomp, b->uncomp_size, &uncomp_size);
+                if (ret != LIBDEFLATE_SUCCESS) {
+                    free(uncomp);
+                    uncomp = NULL;
+                }
+            }
+            libdeflate_free_decompressor(decoder);
+        }
+#else
         uncomp = zlib_mem_inflate((char *)b->data, b->comp_size, &uncomp_size);
+#endif
         if (!uncomp)
             return -1;
         if ((int)uncomp_size != b->uncomp_size) {
