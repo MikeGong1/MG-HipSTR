@@ -19,11 +19,15 @@ class HapAligner {
   std::vector<int32_t> repeat_starts_;
   std::vector<int32_t> repeat_ends_;
 
+  // One workspace per aligner. No score is shared between read pools.
+  std::vector<double> base_probs_, matrices_, seed_probs_, block_probs_, artifact_priors_;
+  std::vector<int> artifacts_;
+
   /**
    * Align the sequence contained in SEQ_0 -> SEQ_N using the recursion
    * 0 -> 1 -> 2 ... N
    **/
-  void align_seq_to_hap(Haplotype* haplotype, bool reuse_alns,
+  void align_seq_to_hap(Haplotype* haplotype, bool reuse_alns, bool traceback,
 			const char* seq_0, int seq_len,
 			const double* base_log_wrong, const double* base_log_correct,
 			double* match_matrix, double* insert_matrix, double* deletion_matrix,

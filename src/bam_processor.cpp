@@ -188,21 +188,8 @@ void BamProcessor::read_and_filter_reads(BamCramMultiReader& reader, const std::
   int32_t file_index     = 0;
   std::string file_label = "0_";
 
-  while (reader.GetNextAlignment(alignment)){
-    // Discard reads where the 1st/2nd mate info isn't clear
-    if (alignment.IsPaired() && (!alignment.IsFirstMate() && !alignment.IsSecondMate()))
-      continue;
-
-    // Discard reads that don't overlap the STR region and whose mate pair has no chance of overlapping the region
-    if (alignment.Position() > region_group.stop() || alignment.GetEndPosition() < region_group.start()){
-      if (!alignment.IsPaired() || alignment.MatePosition() == alignment.Position())
-	continue;
-      if (alignment.MatePosition() > region_group.stop())
-	continue;
-      if (alignment.MatePosition()+alignment.Length()+100 < region_group.start())
-	continue;
-    }
-
+  const CandidateWindow window = {region_group.start(), region_group.stop()};
+  while (reader.GetNextAlignment(alignment, &window)){
     // Stop parsing reads if we've already exceeded the maximum number for downstream analyses
     if (paired_str_alns.size() > MAX_TOTAL_READS){
       TOO_MANY_READS = true;
@@ -520,13 +507,13 @@ void BamProcessor::verify_chromosomes(const std::vector<std::string>& chroms, co
 }
 
 
-void BamProcessor::process_regions(BamCramMultiReader& reader, const std::string& region_file, const std::string& fasta_file,
+void BamProcessor::process_regions(BamCramMultiReader& reader, const std::vector<Region>& regions, const std::string& fasta_file,
 				   const std::map<std::string, std::string>& rg_to_sample, const std::map<std::string, std::string>& rg_to_library, const std::string& full_command,
-				   BamWriter* pass_writer, BamWriter* filt_writer, int32_t max_regions, const std::string& chrom){
-  std::vector<Region> regions;
-  readRegions(region_file, max_regions, chrom, regions, full_logger());
-  orderRegions(regions);
+				   BamWriter* pass_writer, BamWriter* filt_writer){
 
+  // All stored auxiliary fields (in particular RG, AS, XS, XA, SA and
+  // HP) are still decoded. Only BAM output consumes synthesized MD/NM.
+  if (!pass_writer && !filt_writer) reader.SkipDerivedTags();
   FastaReader fasta_reader(fasta_file);
   const BamHeader* bam_header = reader.bam_header();
 
@@ -548,6 +535,11 @@ void BamProcessor::process_regions(BamCramMultiReader& reader, const std::string
 
   std::string cur_chrom = "", chrom_seq = "";
   for (auto region_iter = regions.begin(); region_iter != regions.end(); region_iter++){
+    if (begin_locus(region_iter - regions.begin(), *region_iter)){
+      full_logger() << "Restored checkpoint " << region_iter->name() << " " << region_iter->str() << std::endl;
+      continue;
+    }
+    locus_status_ = "skipped_no_genotype";
     full_logger() << "" << "Processing region " << region_iter->chrom() << " " << region_iter->start() << " " << region_iter->stop() << std::endl;
 
     if (region_iter->stop() - region_iter->start() > MAX_STR_LENGTH){
@@ -555,6 +547,7 @@ void BamProcessor::process_regions(BamCramMultiReader& reader, const std::string
       full_logger() << "Skipping region as the reference allele length exceeds the threshold (" 
 		    << region_iter->stop()-region_iter->start() << " vs " << MAX_STR_LENGTH << ")" << "\n"
 		    << "You can increase this threshold using the --max-str-len option" << std::endl;
+      commit_locus("skipped_max_str_len");
       continue;
     }
     
@@ -567,12 +560,16 @@ void BamProcessor::process_regions(BamCramMultiReader& reader, const std::string
 
     if (region_iter->start() < 50 || region_iter->stop()+50 >= chrom_seq.size()){
       full_logger() << "Skipping region within 50bp of the end of the contig" << std::endl;
+      commit_locus("skipped_contig_boundary");
       continue;
     }
 
     locus_bam_seek_time_ = clock();
-    if (!reader.SetRegion(cur_chrom, (region_iter->start() < MAX_MATE_DIST ? 0: region_iter->start()-MAX_MATE_DIST),
-			  region_iter->stop() + MAX_MATE_DIST))
+    const auto next = region_iter + 1;
+    const int32_t next_start = next == regions.end() || next->chrom() != cur_chrom
+        ? INT32_MAX : std::max(0, next->start() - MAX_MATE_DIST);
+    if (!reader.SetRegion(cur_chrom, std::max(0, region_iter->start() - MAX_MATE_DIST),
+                          region_iter->stop() + MAX_MATE_DIST, next_start))
       printErrorAndDie("One or more BAM files failed to set the region properly");
 
     locus_bam_seek_time_  =  (clock() - locus_bam_seek_time_)/CLOCKS_PER_SEC;
@@ -613,6 +610,7 @@ void BamProcessor::process_regions(BamCramMultiReader& reader, const std::string
 
     process_reads(paired_strs_by_rg, mate_pairs_by_rg, unpaired_strs_by_rg, rg_names, region_group, chrom_seq);
 
+    commit_locus(locus_status_);
     adapter_trimmer_.mark_new_locus(); // Inform the trimmer that future alignments will be for a new STR
   }
 }

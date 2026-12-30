@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include "AlignmentModel.h"
+#include "../cpu_kernels.h"
 #include "AlignmentTraceback.h"
 #include "HapAligner.h"
 #include "HapBlock.h"
@@ -23,12 +24,11 @@ const double IMPOSSIBLE = -1000000000;
 // is above this threshold
 const double MIN_SNP_LOG_PROB_CORRECT = -0.0043648054;
 
-void HapAligner::align_seq_to_hap(Haplotype* haplotype, bool reuse_alns,
+void HapAligner::align_seq_to_hap(Haplotype* haplotype, bool reuse_alns, bool traceback,
 				  const char* seq_0, int seq_len, const double* base_log_wrong, const double* base_log_correct,
 				  double* match_matrix, double* insert_matrix, double* deletion_matrix,
 				  int* best_artifact_size, int* best_artifact_pos, double& left_prob){
   // NOTE: Input matrix structure: Row = Haplotype position, Column = Read index
-  double* L_log_probs = new double[seq_len];
  
   // Initialize first row of matrix (each base position matched with leftmost haplotype base)
   left_prob = 0.0;
@@ -38,7 +38,6 @@ void HapAligner::align_seq_to_hap(Haplotype* haplotype, bool reuse_alns,
     insert_matrix[j]   = base_log_correct[j] + left_prob;
     deletion_matrix[j] = IMPOSSIBLE;
     left_prob         += base_log_correct[j];
-    L_log_probs[j]     = left_prob;
   }
 
   int haplotype_index = 1;
@@ -73,9 +72,28 @@ void HapAligner::align_seq_to_hap(Haplotype* haplotype, bool reuse_alns,
       StutterAlignerClass* stutter_aligner = haplotype->get_block(block_index)->get_stutter_aligner(block_option);
       stutter_aligner->load_read(seq_len, seq_0+seq_len-1, base_log_wrong+seq_len-1, base_log_correct+seq_len-1);
 
-      std::vector<double> block_probs(num_stutter_artifacts); // Reuse in each iteration to avoid reallocation penalty
-      int offset = seq_len-1;
-      for (int j = 0; j < seq_len; ++j, ++matrix_index, --offset){
+      block_probs_.resize(num_stutter_artifacts);
+      artifact_priors_.resize(num_stutter_artifacts);
+      // The prior is fixed for the stutter block and allele, not the read offset.
+      for (int a = 0; a < num_stutter_artifacts; ++a) {
+        int change = rep_info->max_deletion() + a * period;
+        if (block_len + change >= 0)
+          artifact_priors_[a] = rep_info->log_prob_pcr_artifact(block_option, change);
+      }
+      auto& block_probs = block_probs_;
+      int done = 0;
+#ifdef HIPSTR_X86
+      if (hipcpu::tier() == hipcpu::AVX512) {
+        done = stutter_aligner->score_offsets8(seq_0, base_log_wrong, base_log_correct,
+            match_matrix+prev_row_index, artifact_priors_.data(), rep_info->max_deletion(),
+            IMPOSSIBLE, match_matrix+matrix_index, artifact_size_ptr, artifact_pos_ptr);
+        std::fill_n(insert_matrix+matrix_index, done, IMPOSSIBLE);
+        std::fill_n(deletion_matrix+matrix_index, done, IMPOSSIBLE);
+        matrix_index += done;
+      }
+#endif
+      int offset = seq_len-1-done;
+      for (int j = done; j < seq_len; ++j, ++matrix_index, --offset){
 	// Consider valid range of insertions and deletions, including no stutter artifact
 	int art_idx    = 0;
 	double best_LL = IMPOSSIBLE;
@@ -86,7 +104,7 @@ void HapAligner::align_seq_to_hap(Haplotype* haplotype, bool reuse_alns,
 	  if (base_len >= 0){
 	    double prob          = stutter_aligner->align_stutter_region_reverse(base_len, seq_0+j, offset, base_log_wrong+j, base_log_correct+j, artifact_size, art_pos);
 	    double pre_prob      = (j-base_len < 0 ? 0 : match_matrix[j-base_len + prev_row_index]);
-	    block_probs[art_idx] = rep_info->log_prob_pcr_artifact(block_option, artifact_size) + prob + pre_prob;
+	    block_probs[art_idx] = artifact_priors_[art_idx] + prob + pre_prob;
 	  }
 	  else
 	    block_probs[art_idx] = IMPOSSIBLE;
@@ -113,6 +131,29 @@ void HapAligner::align_seq_to_hap(Haplotype* haplotype, bool reuse_alns,
 
       for (; coord_index < block_seq.size(); ++coord_index, ++haplotype_index){
 	assert(matrix_index == seq_len*haplotype_index);
+#ifdef HIPSTR_X86
+        if (haplotype_index != stutter_R+1 && coord_index+8 <= block_seq.size()
+            && hipcpu::tier() == hipcpu::AVX512) {
+          int hp[8];
+          for (int r = 0; r < 8; ++r) {
+            const int q = coord_index + r;
+            hp[r] = std::min(MAX_HOMOP_LEN, std::max(haplotype->homopolymer_length(block_index, q),
+                                haplotype->homopolymer_length(block_index, std::max(0, q-1))));
+          }
+          if (traceback)
+            hipcpu::stripe8<true>(seq_len, seq_0, base_log_correct, base_log_wrong,
+                                  block_seq.data() + coord_index, hp, match_matrix + matrix_index,
+                                  deletion_matrix + matrix_index, insert_matrix + matrix_index);
+          else
+            hipcpu::stripe8(seq_len, seq_0, base_log_correct, base_log_wrong,
+                            block_seq.data() + coord_index, hp,
+                            match_matrix + matrix_index, deletion_matrix + matrix_index);
+          matrix_index += 8*seq_len;
+          coord_index += 7;
+          haplotype_index += 7;
+          continue;
+        }
+#endif
 	char hap_char = block_seq[coord_index];
 	
 	// Update the homopolymer tract length
@@ -138,25 +179,14 @@ void HapAligner::align_seq_to_hap(Haplotype* haplotype, bool reuse_alns,
 	  continue;
 	}
 
-	std::vector<double> match_probs; match_probs.reserve(3); // Reuse for each iteration to avoid reallocation penalty
-	for (int j = 1; j < seq_len; ++j, ++matrix_index){
-	  // Compute all match-related deletion probabilities (including normal read extension, where k = 1)
-	  match_probs.push_back(insert_matrix[matrix_index-1]           + LOG_MATCH_TO_INS[homopolymer_len]);
-	  match_probs.push_back(match_matrix[matrix_index-seq_len-1]    + LOG_MATCH_TO_MATCH[homopolymer_len]);
-	  match_probs.push_back(deletion_matrix[matrix_index-seq_len-1] + LOG_MATCH_TO_DEL[homopolymer_len]);
-
-	  double match_emit             = (seq_0[j] == hap_char ? base_log_correct[j] : base_log_wrong[j]);
-	  match_matrix[matrix_index]    = match_emit          + std::max(match_probs[0], std::max(match_probs[1], match_probs[2]));
-	  insert_matrix[matrix_index]   = base_log_correct[j] + std::max(match_matrix[matrix_index-seq_len-1] + LOG_INS_TO_MATCH,
-									insert_matrix[matrix_index-1]         + LOG_INS_TO_INS);
-	  deletion_matrix[matrix_index] = std::max(match_matrix[matrix_index-seq_len]    + LOG_DEL_TO_MATCH,
-						   deletion_matrix[matrix_index-seq_len] + LOG_DEL_TO_DEL);
-	  match_probs.clear();
-	}	
+        int row_start = matrix_index - 1;
+        hipcpu::fill_row({seq_len, homopolymer_len, hap_char, seq_0, base_log_correct,
+                          base_log_wrong, match_matrix + row_start, insert_matrix + row_start,
+                          deletion_matrix + row_start});
+        matrix_index += seq_len - 1;
       }
     }
   }
-  delete [] L_log_probs;
   assert(haplotype_index == haplotype->cur_size());
 }
 
@@ -177,7 +207,9 @@ double HapAligner::compute_aln_logprob(int base_seq_len, int seed_base,
   double SEED_LOG_MATCH_PRIOR = -int_log(num_seeds);
   
   double max_LL;
-  std::vector<double> log_probs;
+  auto& log_probs = seed_probs_;
+  log_probs.clear();
+  log_probs.reserve(num_seeds);
   // Left flank entirely outside of haplotype window, seed aligned with 0   
   log_probs.push_back(SEED_LOG_MATCH_PRIOR + (seed_char == fw_haplotype_->get_first_char() ? log_seed_correct: log_seed_wrong)
 		      + l_prob + r_match_matrix[rflank_len*(hapsize-1)-1]);
@@ -576,8 +608,9 @@ void HapAligner::process_read(const Alignment& aln, int seed_base, const BaseQua
   assert(aln.get_sequence().size() == aln.get_base_qualities().size());
 
   // Extract probabilites related to base quality scores
-  double* base_log_wrong   = new double[aln.get_sequence().size()]; // log10(Prob(error))
-  double* base_log_correct = new double[aln.get_sequence().size()]; // log10(Prob(correct))
+  base_probs_.resize(2 * aln.get_sequence().size());
+  double* base_log_wrong = base_probs_.data();
+  double* base_log_correct = base_log_wrong + aln.get_sequence().size();
   const std::string& qual_string = aln.get_base_qualities();
   for (unsigned int j = 0; j < qual_string.size(); j++){
     base_log_wrong[j]   = base_quality->log_prob_error(qual_string[j]);
@@ -590,16 +623,22 @@ void HapAligner::process_read(const Alignment& aln, int seed_base, const BaseQua
   // Allocate scoring matrices based on the maximum haplotype size
   int max_hap_size          = fw_haplotype_->max_size();
   int num_hap_blocks        = fw_haplotype_->num_blocks();
-  double* l_match_matrix    = new double [seed_base*max_hap_size];
-  double* l_insert_matrix   = new double [seed_base*max_hap_size];
-  double* l_deletion_matrix = new double [seed_base*max_hap_size];
-  int* l_best_artifact_size = new int    [seed_base*num_hap_blocks];
-  int* l_best_artifact_pos  = new int    [seed_base*num_hap_blocks];
-  double* r_match_matrix    = new double [(base_seq_len-seed_base-1)*max_hap_size];
-  double* r_insert_matrix   = new double [(base_seq_len-seed_base-1)*max_hap_size];
-  double* r_deletion_matrix = new double [(base_seq_len-seed_base-1)*max_hap_size];
-  int* r_best_artifact_size = new int    [(base_seq_len-seed_base-1)*num_hap_blocks];
-  int* r_best_artifact_pos  = new int    [(base_seq_len-seed_base-1)*num_hap_blocks];
+  const size_t left = seed_base, right = base_seq_len - seed_base - 1;
+  const size_t left_size = left * max_hap_size, right_size = right * max_hap_size;
+  const size_t cells = 3 * (left_size + right_size);
+  const size_t events = 2 * (left + right) * num_hap_blocks;
+  if (matrices_.size() < cells) matrices_.resize(cells);
+  if (artifacts_.size() < events) artifacts_.resize(events);
+  double* l_match_matrix = matrices_.data();
+  double* l_insert_matrix = l_match_matrix + left_size;
+  double* l_deletion_matrix = l_insert_matrix + left_size;
+  double* r_match_matrix = l_deletion_matrix + left_size;
+  double* r_insert_matrix = r_match_matrix + right_size;
+  double* r_deletion_matrix = r_insert_matrix + right_size;
+  int* l_best_artifact_size = artifacts_.data();
+  int* l_best_artifact_pos = l_best_artifact_size + left * num_hap_blocks;
+  int* r_best_artifact_size = l_best_artifact_pos + left * num_hap_blocks;
+  int* r_best_artifact_pos = r_best_artifact_size + right * num_hap_blocks;
   double max_LL             = -100000000;
 
   // Reverse bases and quality scores for the right flank
@@ -621,10 +660,10 @@ void HapAligner::process_read(const Alignment& aln, int seed_base, const BaseQua
     // Perform alignment to current haplotype
     double l_prob, r_prob;
     int max_index;
-    align_seq_to_hap(fw_haplotype_, reuse_alns, base_seq, seed_base, base_log_wrong, base_log_correct,
+    align_seq_to_hap(fw_haplotype_, reuse_alns, retrace_aln, base_seq, seed_base, base_log_wrong, base_log_correct,
 		     l_match_matrix, l_insert_matrix, l_deletion_matrix, l_best_artifact_size, l_best_artifact_pos, l_prob);
 
-    align_seq_to_hap(rev_haplotype_, reuse_alns, rev_rseq.c_str(), rev_rseq.size(), base_log_wrong+seed_base+1, base_log_correct+seed_base+1,
+    align_seq_to_hap(rev_haplotype_, reuse_alns, retrace_aln, rev_rseq.c_str(), rev_rseq.size(), base_log_wrong+seed_base+1, base_log_correct+seed_base+1,
 		     r_match_matrix, r_insert_matrix, r_deletion_matrix, r_best_artifact_size, r_best_artifact_pos, r_prob);
     
     double LL = compute_aln_logprob(base_seq_len, seed_base, base_seq[seed_base], base_log_wrong[seed_base], base_log_correct[seed_base],
@@ -692,20 +731,6 @@ void HapAligner::process_read(const Alignment& aln, int seed_base, const BaseQua
   } while (fw_haplotype_->next() && rev_haplotype_->next());
   fw_haplotype_->reset();
   rev_haplotype_->reset();
-
-  // Deallocate arrays and scoring matrices
-  delete [] l_match_matrix;
-  delete [] l_insert_matrix;
-  delete [] l_deletion_matrix;
-  delete [] l_best_artifact_size;
-  delete [] l_best_artifact_pos;
-  delete [] r_match_matrix;
-  delete [] r_insert_matrix;
-  delete [] r_deletion_matrix;
-  delete [] r_best_artifact_size;
-  delete [] r_best_artifact_pos;
-  delete [] base_log_wrong;
-  delete [] base_log_correct;
 }
 
 AlignmentTrace* HapAligner::trace_optimal_aln(const Alignment& orig_aln, int seed_base, int best_haplotype, const BaseQuality* base_quality){

@@ -4,11 +4,39 @@
 
 #include "alignment_filters.h"
 #include "error.h"
-#include "zalgorithm.h"
+#include <cctype>
 
 using namespace std;
 
 namespace AlignmentFilters {
+  static inline bool same_base(char a, char b) {
+    if (a == b) return true;
+    // BAM bases are uppercase ASCII. Only a case-only difference can
+    // still match the reference; check it with the original case folding.
+    return (a ^ b) == ('a' ^ 'A') && tolower(a) == tolower(b);
+  }
+
+  // A competing end defeats the anchor exactly when it matches the
+  // anchor's entire matching prefix (or suffix). No other lengths are used.
+  static bool unique_end(const string& bases, const string& ref, int anchor,
+                         int first, int last, bool reverse) {
+    const int step = reverse ? -1 : 1;
+    const int n = bases.size(), length = ref.size();
+    const int from = reverse ? n-1 : 0;
+    const int available = reverse ? anchor+1 : length-anchor;
+    int needed = 0;
+    while (needed < n && needed < available &&
+           same_base(bases[from+step*needed], ref[anchor+step*needed])) ++needed;
+    for (int pos = first; pos <= last; ++pos) {
+      if (pos == anchor || (reverse ? pos+1 : length-pos) < needed) continue;
+      int matched = 0;
+      while (matched < needed &&
+             same_base(bases[from+step*matched], ref[pos+step*matched])) ++matched;
+      if (matched == needed) return false;
+    }
+    return true;
+  }
+
   template<typename CigarIterator> int GetDistToIndel(CigarIterator iter, CigarIterator end){
     // Process leading clipping ops
     if (iter != end && iter->Type == 'H')
@@ -68,7 +96,7 @@ namespace AlignmentFilters {
 	if (read_index + cigar_iter->Length > aln.Length())
 	  printErrorAndDie("Nucleotides for aligned read don't correspond to the CIGAR string");
 	for (unsigned int len = cigar_iter->Length; len > 0; len--){
-	  if ((char)tolower(ref_seq[ref_index]) == (char)tolower(aln.QueryBases()[read_index]))
+	  if (same_base(ref_seq[ref_index], aln.QueryBases()[read_index]))
 	    match_run++;
 	  else {
 	    if (beginning) head_match = match_run;
@@ -182,17 +210,7 @@ namespace AlignmentFilters {
       int start_index = start - ref_seq_start;
       int start       = max(0, start_index - max_external);
       int stop        = min(static_cast<int>((ref_seq.size()-1)), start_index + max_internal);
-      vector<int> match_counts;
-      ZAlgorithm::GetPrefixMatchCounts(bases, ref_seq, start, stop, match_counts);
-
-      int align_index = start_index - start;
-      int num_matches = match_counts[align_index];
-      for (int i = 0; i < static_cast<int>(match_counts.size()); i++){
-	if (i == align_index)
-	  continue;
-	if (match_counts[i] >= num_matches)
-	  return false;
-      }
+      if (!unique_end(bases, ref_seq, start_index, start, stop, false)) return false;
     }
 
     // Check that the suffix match is the longest
@@ -200,18 +218,8 @@ namespace AlignmentFilters {
       int end_index = end - ref_seq_start;
       int start     = max(0, end_index - max_internal);
       int stop      = min(static_cast<int>(ref_seq.size()-1), end_index + max_external);
-      vector<int> match_counts;
-      ZAlgorithm::GetSuffixMatchCounts(bases, ref_seq, start, stop, match_counts);
-      
-      int align_index = end_index - start;
-      int num_matches = match_counts[align_index];
-      for (int i = 0; i < static_cast<int>(match_counts.size()); i++){
-	if (i == align_index)
-	  continue;
-	if (match_counts[i] >= num_matches)
-	  return false;
-      }
-    }       
+      if (!unique_end(bases, ref_seq, end_index, start, stop, true)) return false;
+    }
     return true;
   }
 }

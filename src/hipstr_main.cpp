@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "bam_io.h"
+#include "cpu_kernels.h"
 #include "error.h"
 #include "genotyper_bam_processor.h"
 #include "pedigree.h"
@@ -45,6 +46,7 @@ void print_usage(int def_mdist, int def_min_reads, int def_max_reads, int def_ma
 	    << "\t" << "                                      "  << "\t" << " used as candidate variants instead of finding candidates in the BAMs/CRAMs (Default)" << "\n"
 	    << "\t" << "--snp-vcf    <phased_snps.vcf.gz>     "  << "\t" << "Bgzipped input VCF file containing phased SNP genotypes for the samples"               << "\n"
 	    << "\t" << "                                      "  << "\t" << " to be genotyped. These SNPs will be used to physically phase STRs "                   << "\n"
+            << "\t" << "--checkpoint-dir <existing_dir>       " << "\t" << "Save/resume each locus (same inputs/options, one process per directory; VCF output only)" << "\n"
 	    << "\t" << "--stutter-in <stutter_models.txt>     "  << "\t" << "Use stutter models in the file to genotype STRs (Default = Learn via EM algorithm)"    << "\n" << "\n"
     
 	    << "Optional output parameters:" << "\n"
@@ -155,6 +157,7 @@ void parse_command_line_args(int argc, char** argv,
     {"max-reads",       required_argument, 0, 'n'},
     {"max-flank-indel", required_argument, 0, 'F'},
     {"str-vcf",         required_argument, 0, 'o'},
+    {"checkpoint-dir",  required_argument, 0, 1001},
     {"ref-vcf",         required_argument, 0, 'p'},
     {"regions",         required_argument, 0, 'r'},
     {"snp-vcf",         required_argument, 0, 'v'},
@@ -203,6 +206,9 @@ void parse_command_line_args(int argc, char** argv,
 
     switch(c){
     case 0:
+      break;
+    case 1001:
+      bam_processor.set_checkpoint_dir(optarg);
       break;
     case 'b':
       bamlist_string = std::string(optarg);
@@ -348,6 +354,8 @@ void parse_command_line_args(int argc, char** argv,
 }
 
 int main(int argc, char** argv){
+  if (std::getenv("HIPSTR_CPU_REPORT"))
+    std::cerr << "HipSTR CPU kernels: " << hipcpu::name() << std::endl;
   double total_time = clock();
   precompute_integer_logs(); // Calculate and cache log of integers from 1 -> 999
 
@@ -387,6 +395,10 @@ int main(int argc, char** argv){
   else if (!skip_genotyping && str_vcf_out_file.empty())
     printErrorAndDie("--str-vcf option required");
 
+  if (bam_processor.checkpoint_enabled() &&
+      (skip_genotyping || bam_processor.checkpoint_has_side_outputs() || !bam_pass_out_file.empty() || !bam_filt_out_file.empty()))
+    printErrorAndDie("--checkpoint-dir supports STR VCF output only; side outputs cannot be resumed");
+
   // Check that the FASTA file exists
   if (!file_exists(fasta_file) || !is_file(fasta_file))
     printErrorAndDie("FASTA file " + fasta_file + " does not exist. Please ensure that the path provided to --fasta is a valid FASTA file");
@@ -413,7 +425,15 @@ int main(int argc, char** argv){
   // Open all BAM/CRAM files
   std::string cram_fasta_path = fasta_file;
   int merge_type = BamCramMultiReader::ORDER_ALNS_BY_FILE;
-  BamCramMultiReader reader(bam_files, cram_fasta_path, merge_type);
+  std::vector<Region> regions;
+  readRegions(region_file, 10000000, chrom, regions, bam_processor.full_logger());
+  orderRegions(regions);
+  CramStarts starts;
+  if (bam_files.size() > 1) {
+    for (const auto& r : regions)
+      starts[r.chrom()].push_back(std::max(0, r.start() - bam_processor.MAX_MATE_DIST) + 1);
+  }
+  BamCramMultiReader reader(bam_files, cram_fasta_path, merge_type, true, starts);
 
   // Construct filename->read group map (if one has been specified) and determine the list
   // of samples of interest based on either the specified names or the RG tags in the BAM/CRAM headers
@@ -551,7 +571,7 @@ int main(int argc, char** argv){
   }
 
   // Run analysis
-  bam_processor.process_regions(reader, region_file, fasta_file, rg_ids_to_sample, rg_ids_to_library, full_command, bam_pass_writer, bam_filt_writer, 10000000, chrom);
+  bam_processor.process_regions(reader, regions, fasta_file, rg_ids_to_sample, rg_ids_to_library, full_command, bam_pass_writer, bam_filt_writer);
   bam_processor.finish();
 
   if (bam_pass_writer != NULL) delete bam_pass_writer;

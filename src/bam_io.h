@@ -87,6 +87,21 @@ public:
     return *this;
   }
 
+  // The prefetch buffer contains a raw, untrimmed record. Give htslib our
+  // previous buffer to fill on the next call, without copying alignment data.
+  void take_record(BamAlignment& src){
+    assert(!src.built_);
+    std::swap(b_, src.b_);
+    file_ = src.file_;
+    ref_ = src.ref_;
+    mate_ref_ = src.mate_ref_;
+    built_ = false;
+    length_ = src.length_;
+    pos_ = src.pos_;
+    end_pos_ = src.end_pos_;
+    cigar_ops_.clear();
+  }
+
   ~BamAlignment(){
     bam_destroy1(b_);
   }
@@ -439,6 +454,26 @@ class BamMultiHeader : public BamHeader {
 
 
 
+// These are the first two tests of BamProcessor::read_and_filter_reads.
+// Both raw CRAM and BAM coordinates below are zero-based, end exclusive.
+struct CandidateWindow {
+  int32_t start, stop;
+
+  bool discard(int flag, int32_t pos, int32_t end, int32_t mate, int32_t length) const {
+    const bool paired = flag & BAM_FPAIRED;
+    if (paired && !(flag & (BAM_FREAD1 | BAM_FREAD2))) return true;
+    if (pos <= stop && end >= start) return false;
+    return !paired || mate == pos || mate > stop || mate + length + 100 < start;
+  }
+
+  bool discard(const BamAlignment& aln) const {
+    return discard(aln.b_->core.flag, aln.Position(), aln.GetEndPosition(), aln.MatePosition(), aln.Length());
+  }
+};
+
+// One-based seek positions, in the same sorted order as the genotyping loop.
+using CramStarts = std::map<std::string, std::vector<int32_t>>;
+
 class BamCramReader {
 private:
   samFile   *in_;
@@ -448,6 +483,7 @@ private:
   BamHeader*  header_;
   bool shared_header_;
   bool cram_done_;
+  int32_t consumed_end_ = 0;
 
   // Instance variables for the most recently set region
   hts_itr_t *iter_;        // Iterator
@@ -469,6 +505,15 @@ private:
 
   void clear_cram_data_structures();
 
+  // Separate arrays keep each closed interval at 12 bytes without
+  // unaligned loads. The CRAM iterator consumes one offset per seek.
+  struct SeekRanges {
+    std::vector<int32_t> ends;
+    std::vector<int64_t> offsets;
+  };
+  std::vector<SeekRanges> cram_ranges_;
+  void select_cram_offset(int tid, int32_t pos);
+
 public:
   BamCramReader(const std::string& path, std::string fasta_path = "");
 
@@ -476,6 +521,13 @@ public:
   const std::string& path()     const { return path_;   }
   
   ~BamCramReader();
+  void SkipDiscarded(const CandidateWindow& window);
+  void PlanCram(const CramStarts& starts, refs_t*& references);
+  void SkipDerivedTags() {
+    if (in_->is_cram && hts_set_opt(in_, CRAM_OPT_DECODE_MD, 0) != 0)
+      printErrorAndDie("Could not configure CRAM tag decoding");
+  }
+  void FinishRegion(int32_t next_start);
 
   bool GetNextAlignment(BamAlignment& aln);
 
@@ -505,7 +557,9 @@ public:
 class BamCramMultiReader {
  private:
   std::vector<BamCramReader*> bam_readers_;
-  std::vector<bool> reader_unset_;
+  size_t next_file_ = 0;
+  int32_t next_start_ = 0;
+  bool buffered_ = false;
   std::vector<BamAlignment> cached_alns_;
   std::vector<std::pair<int32_t, int32_t> > aln_heap_;
   int merge_type_;
@@ -524,11 +578,13 @@ class BamCramMultiReader {
   const static int ORDER_ALNS_BY_POSITION = 0;
   const static int ORDER_ALNS_BY_FILE     = 1;
 
-  BamCramMultiReader(const std::vector<std::string>& paths, std::string fasta_path = "", int merge_type = ORDER_ALNS_BY_POSITION, bool share_headers = true){
+  BamCramMultiReader(const std::vector<std::string>& paths, std::string fasta_path = "", int merge_type = ORDER_ALNS_BY_POSITION, bool share_headers = true,
+                     const CramStarts& starts = CramStarts()){
     if (paths.empty())
       printErrorAndDie("Must provide at least one file to BamCramMultiReader constructor");
     if (merge_type != ORDER_ALNS_BY_POSITION && merge_type != ORDER_ALNS_BY_FILE)
       printErrorAndDie("Invalid merge type provided to BamCramMultiReader constructor");
+    refs_t* shared_fai = nullptr;
     for (size_t i = 0; i < paths.size(); i++){
       cached_alns_.push_back(BamAlignment());
       bam_readers_.push_back(new BamCramReader(paths[i], fasta_path));
@@ -539,9 +595,9 @@ class BamCramMultiReader {
 	if (share_headers)
 	  bam_readers_[i]->use_shared_header(multi_header_);
       }
+      if (!starts.empty()) bam_readers_.back()->PlanCram(starts, shared_fai);
     }
     merge_type_   = merge_type;
-    reader_unset_ = std::vector<bool>(bam_readers_.size(), false);
     chrom_        = "";
     start_        = -1;
     end_          = -1;
@@ -554,11 +610,15 @@ class BamCramMultiReader {
   }
 
   int get_merge_type() const { return merge_type_; }
+
+  void SkipDerivedTags() {
+    for (auto* reader : bam_readers_) reader->SkipDerivedTags();
+  }
   const BamHeader* bam_header() const { return multi_header_; }
 
-  bool SetRegion(const std::string& chrom, int32_t start, int32_t end);
+  bool SetRegion(const std::string& chrom, int32_t start, int32_t end, int32_t next_start = 0);
 
-  bool GetNextAlignment(BamAlignment& aln);
+  bool GetNextAlignment(BamAlignment& aln, const CandidateWindow* window = nullptr);
 };
 
 

@@ -135,6 +135,7 @@ StutterModel* GenotyperBamProcessor::learn_stutter_model(std::vector<BamAlnList>
   if (inf_reads < MIN_TOTAL_READS){
     full_logger() << "Skipping locus with too few informative reads for stutter training: TOTAL=" << inf_reads << ", MIN=" << MIN_TOTAL_READS << std::endl;
     too_few_reads_++;
+    locus_status_ = "skipped_few_informative_reads";
     return NULL;
   }
 
@@ -152,6 +153,7 @@ StutterModel* GenotyperBamProcessor::learn_stutter_model(std::vector<BamAlnList>
   }
   else {
     num_em_fail_++;
+    locus_status_ = "skipped_stutter_training_failed";
     full_logger() << "Stutter model training failed for locus " << region.chrom() << ":" << region.start() << "-" << region.stop()
 		  << " with " << inf_reads << " informative reads" << std::endl;
     return NULL;
@@ -168,6 +170,7 @@ void GenotyperBamProcessor::analyze_reads_and_phasing(std::vector<BamAlnList>& a
   if (total_reads < MIN_TOTAL_READS){
     full_logger() << "Skipping locus with too few reads: TOTAL=" << total_reads << ", MIN=" << MIN_TOTAL_READS << std::endl;
     too_few_reads_++;
+    locus_status_ = "skipped_few_reads";
     return;
   }
   // Can't simply check the total number of reads because the bam processor may have stopped reading at the threshold and then removed PCR duplicates
@@ -175,6 +178,7 @@ void GenotyperBamProcessor::analyze_reads_and_phasing(std::vector<BamAlnList>& a
   if (TOO_MANY_READS){
     full_logger() << "Skipping locus with too many reads: TOTAL=" << total_reads << ", MAX=" << MAX_TOTAL_READS << std::endl;
     too_many_reads_++;
+    locus_status_ = "skipped_many_reads";
     return;
   }
 
@@ -204,6 +208,7 @@ void GenotyperBamProcessor::analyze_reads_and_phasing(std::vector<BamAlnList>& a
       else {
 	full_logger() << "WARNING: No stutter model found for " << region_iter->chrom() << ":" << region_iter->start() << "-" << region_iter->stop() << std::endl;
 	num_missing_models_++;
+        locus_status_ = "skipped_missing_stutter_model";
       }
     }
     else {
@@ -225,6 +230,7 @@ void GenotyperBamProcessor::analyze_reads_and_phasing(std::vector<BamAlnList>& a
     left_align_reads(region_group, chrom_seq, alignments, log_p1s, log_p2s, filt_log_p1s,
 		     filt_log_p2s, left_alignments);
 
+    locus_status_ = "skipped_genotyping_failed";
     bool run_assembly = true;
     seq_genotyper = new SeqStutterGenotyper(region_group, haploid, run_assembly, left_alignments, filt_log_p1s, filt_log_p2s, rg_names, chrom_seq,
 					    stutter_models, ref_vcf_, selective_logger());

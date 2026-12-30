@@ -56,6 +56,9 @@ class BamProcessor {
  virtual void init_output_vcf(const std::string& fasta_path, const std::vector<std::string>& chroms, const std::string& full_command) = 0;
 
  protected:
+ virtual bool begin_locus(size_t index, const Region& region){ return false; }
+ virtual void commit_locus(const std::string& status){}
+ std::string locus_status_;
  AdapterTrimmer adapter_trimmer_;
  BaseQuality base_quality_;
  bool bams_from_10x_; // True iff BAMs were generated from 10X GEMCODE platform
@@ -114,9 +117,9 @@ class BamProcessor {
  void use_10x_bam_tags()         { bams_from_10x_ = true;          }
 
  void process_regions(BamCramMultiReader& reader,
-		      const std::string& region_file, const std::string& fasta_file,
+		      const std::vector<Region>& regions, const std::string& fasta_file,
 		      const std::map<std::string, std::string>& rg_to_sample, const std::map<std::string, std::string>& rg_to_library, const std::string& full_command,
-		      BamWriter* pass_writer, BamWriter* filt_writer, int32_t max_regions, const std::string& chrom);
+		      BamWriter* pass_writer, BamWriter* filt_writer);
   
  virtual void process_reads(std::vector<BamAlnList>& paired_strs_by_rg,
 			    std::vector<BamAlnList>& mate_pairs_by_rg,

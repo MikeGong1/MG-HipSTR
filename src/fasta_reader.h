@@ -1,6 +1,7 @@
 #ifndef FASTA_READER_H_
 #define FASTA_READER_H_
 
+#include <algorithm>
 #include <assert.h>
 #include <iostream>
 #include <map>
@@ -69,11 +70,21 @@ class FastaReader {
     if (index_iter == chrom_to_index_.end())
       printErrorAndDie("No entry for chromosome " + chrom + " found in FASTA files");
 
-    int length;
-    char* result = fai_fetch(index_iter->second, chrom_key.c_str(), &length);
-    assert(result != NULL);
-    seq.assign(result, length);
-    free((void *)result);
+    // Do not hold the old contig, a full C buffer and its string copy at
+    // once. faidx_fetch_seq returns inclusive ranges in the same base order.
+    const int length = faidx_seq_len(index_iter->second, chrom_key.c_str());
+    seq.clear();
+    seq.reserve(length);
+    const int chunk = 1 << 20;
+    for (int start = 0; start < length; ){
+      const int count = std::min(chunk, length - start);
+      int got;
+      char* result = faidx_fetch_seq(index_iter->second, chrom_key.c_str(), start, start + count - 1, &got);
+      if (!result || got != count) printErrorAndDie("Failed to read chromosome " + chrom);
+      seq.append(result, got);
+      free(result);
+      start += count;
+    }
   }
 
   /*

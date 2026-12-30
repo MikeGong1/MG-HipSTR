@@ -46,7 +46,7 @@ double Genotyper::calc_log_sample_posteriors(std::vector<int>& read_weights){
   assert(read_weights.size() == num_reads_);
   init_log_sample_priors(log_sample_posteriors_);
 
-  const int num_diplotypes = num_alleles_*num_alleles_;
+  const size_t num_diplotypes = size_t(num_alleles_)*num_alleles_;
   double* read_LL_ptr      = log_aln_probs_;
   for (int read_index = 0; read_index < num_reads_; ++read_index){
     double* sample_LL_ptr = log_sample_posteriors_ + num_diplotypes*sample_label_[read_index];
@@ -79,23 +79,6 @@ double Genotyper::calc_log_sample_posteriors(std::vector<int>& read_weights){
   return total_LL;
 }
 
-void Genotyper::get_optimal_haplotypes(std::vector< std::pair<int, int> >& gts) const {
-  assert(gts.size() == 0);
-  gts = std::vector< std::pair<int,int> > (num_samples_, std::pair<int,int>(-1,-1));
-  double* log_posterior_ptr = log_sample_posteriors_;
-  std::vector<double> log_phased_posteriors(num_samples_, -DBL_MAX);
-  for (unsigned int sample_index = 0; sample_index < num_samples_; ++sample_index){
-    for (int index_1 = 0; index_1 < num_alleles_; ++index_1){
-      for (int index_2 = 0; index_2 < num_alleles_; ++index_2, ++log_posterior_ptr){
-        if (*log_posterior_ptr > log_phased_posteriors[sample_index]){
-          log_phased_posteriors[sample_index] = *log_posterior_ptr;
-          gts[sample_index] = std::pair<int,int>(index_1, index_2);
-        }
-      }
-    }
-  }
-}
-
 void Genotyper::calc_PLs(const std::vector<double>& gls, std::vector<int>& pls) const {
   assert(pls.empty());
   double max_gl = *(std::max_element(gls.begin(), gls.end()));
@@ -126,7 +109,7 @@ double Genotyper::calc_gl_diff(const std::vector<double>& gls, int gt_a, int gt_
   return ((std::fabs(max_gl-gls[gl_index]) < TOLERANCE) ? (max_gl-second_gl) : gls[gl_index]-max_gl);
 }
 
-void Genotyper::extract_genotypes_and_likelihoods(int num_variants, std::vector<int>& hap_to_allele,
+void Genotyper::extract_genotypes_and_likelihoods(const RepeatPosteriors& repeat,
 						  std::vector< std::pair<int,int>  >& best_haplotypes,
 						  std::vector< std::pair<int,int>  >& best_gts,
 						  std::vector<double>& log_phased_posteriors,     std::vector<double>& log_unphased_posteriors,
@@ -138,46 +121,16 @@ void Genotyper::extract_genotypes_and_likelihoods(int num_variants, std::vector<
   assert(hap_log_phased_posteriors.empty() && hap_log_unphased_posteriors.empty());
   assert(best_haplotypes.empty() && best_gts.empty() && gls.empty() && pls.empty() && phased_gls.empty());
 
-  // Use the standard genotyper approach to find the ML combination of haplotypes
+  const auto& hap_to_allele = repeat.allele;
+  const int num_variants = repeat.variants;
+  const auto& total_log_phased_posteriors = repeat.total;
+  hap_log_phased_posteriors = hap_phased_;
+  hap_log_unphased_posteriors = hap_unphased_;
   get_optimal_haplotypes(best_haplotypes);
 
   // Extract the ML alleles for the variant
   for (int sample_index = 0; sample_index < num_samples_; sample_index++)
     best_gts.push_back(std::pair<int,int>(hap_to_allele[best_haplotypes[sample_index].first], hap_to_allele[best_haplotypes[sample_index].second]));
-
-  // Marginalize over all haplotypes to compute the genotype posteriors and use streaming log-sum-exp to aggregate values
-  std::vector< std::vector<double>  > max_log_phased_posteriors   (num_samples_, std::vector<double>(num_variants*num_variants, -DBL_MAX/2));
-  std::vector< std::vector<double>  > total_log_phased_posteriors (num_samples_, std::vector<double>(num_variants*num_variants, 0.0));
-  double* log_posterior_ptr = log_sample_posteriors_;
-  for (unsigned int sample_index = 0; sample_index < num_samples_; ++sample_index)
-    for (int index_1 = 0; index_1 < num_alleles_; ++index_1){
-      for (int index_2 = 0; index_2 < num_alleles_; ++index_2, ++log_posterior_ptr){
-	int gt_index = num_variants*hap_to_allele[index_1] + hap_to_allele[index_2];
-	update_streaming_log_sum_exp(*log_posterior_ptr, max_log_phased_posteriors[sample_index][gt_index], total_log_phased_posteriors[sample_index][gt_index]);
-    }
-  }
-  int gt_index = 0;
-  for (int index_1 = 0; index_1 < num_variants; ++index_1){
-    for (int index_2 = 0; index_2 < num_variants; ++index_2, ++gt_index){
-      for (unsigned int sample_index = 0; sample_index < num_samples_; ++sample_index){
-	double total = finish_streaming_log_sum_exp(max_log_phased_posteriors[sample_index][gt_index], total_log_phased_posteriors[sample_index][gt_index]);
-	total_log_phased_posteriors[sample_index][gt_index] = total;
-      }
-    }
-  }
-
-  // Extract the posteriors for the optimal phased and unphased haplotypes
-  log_posterior_ptr = log_sample_posteriors_;
-  for (int sample_index = 0; sample_index < num_samples_; sample_index++){
-    int hap_index_a = best_haplotypes[sample_index].first*num_alleles_  + best_haplotypes[sample_index].second;
-    int hap_index_b = best_haplotypes[sample_index].second*num_alleles_ + best_haplotypes[sample_index].first;
-    hap_log_phased_posteriors.push_back(log_posterior_ptr[hap_index_a]);
-    if (hap_index_a != hap_index_b)
-      hap_log_unphased_posteriors.push_back(fast_log_sum_exp(log_posterior_ptr[hap_index_a], log_posterior_ptr[hap_index_b]));
-    else
-      hap_log_unphased_posteriors.push_back(log_posterior_ptr[hap_index_a]);
-    log_posterior_ptr += num_alleles_*num_alleles_;
-  }
 
   // Store the aggregated posterior values in the provided vectors
   for (int sample_index = 0; sample_index < num_samples_; sample_index++){

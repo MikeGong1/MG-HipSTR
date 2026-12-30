@@ -42,53 +42,40 @@ void remove_pcr_duplicates(const BaseQuality& base_quality, bool use_bam_rgs,
     if (read_pairs.size() == 0)
       continue;
 
-    // When both mates in a pair overlap the STR, they generate pseudo PCR duplicates because the read pair is included twice in the input (but reversed).
-    // To use both reads for genotyping, we don't want to remove these duplicates for downstream analysis. Instead, we use this flag to track
-    // if this issue has occurred and undo the duplicate removal when saving the alignments
-    bool include_rev  = false;
-    size_t best_index = 0;
+    // A shared name alone does not identify reciprocal reads: primary and
+    // supplementary alignments may share both the name and start positions.
+    auto save_best_pair = [&](size_t begin, size_t end, size_t best){
+      if (read_pairs[best].single_ended()){
+        unpaired_strs_by_rg[i].push_back(read_pairs[best].aln_one());
+        return;
+      }
+      paired_strs_by_rg[i].push_back(read_pairs[best].aln_one());
+      mate_pairs_by_rg[i].push_back(read_pairs[best].aln_two());
+      for (size_t k = begin; k < end; ++k){
+        if (k != best && read_pairs[k].reverse_of(read_pairs[best])){
+          // Restore the STR alignment that passed filtering, with its own PF tag.
+          paired_strs_by_rg[i].push_back(read_pairs[k].aln_one());
+          mate_pairs_by_rg[i].push_back(read_pairs[best].aln_one());
+          dup_count--;
+          break;
+        }
+      }
+    };
+    size_t group_begin = 0, best_index = 0;
     for (size_t j = 1; j < read_pairs.size(); j++){
       if (read_pairs[j].duplicate(read_pairs[best_index])){
-	dup_count++;
-	// Update index if new pair's STR read has a higher total base quality
-	if (base_quality.sum_log_prob_correct(read_pairs[j].aln_one().Qualities()) >
-	    base_quality.sum_log_prob_correct(read_pairs[best_index].aln_one().Qualities())){
-	  best_index  = j;
-	  include_rev = (read_pairs[best_index].name().compare(read_pairs[j-1].name()) == 0);
-	}
-	else if (j == best_index+1)
-	  include_rev |= (read_pairs[best_index].name().compare(read_pairs[j].name()) == 0);
+        dup_count++;
+        if (base_quality.sum_log_prob_correct(read_pairs[j].aln_one().Qualities()) >
+            base_quality.sum_log_prob_correct(read_pairs[best_index].aln_one().Qualities()))
+          best_index = j;
       }
       else {
-	// Keep best pair from prior set of duplicates
-	if (read_pairs[best_index].single_ended())
-	  unpaired_strs_by_rg[i].push_back(read_pairs[best_index].aln_one());
-	else {
-	  paired_strs_by_rg[i].push_back(read_pairs[best_index].aln_one());
-	  mate_pairs_by_rg[i].push_back(read_pairs[best_index].aln_two());
-	  if (include_rev){
-	    dup_count--;
-	    paired_strs_by_rg[i].push_back(read_pairs[best_index].aln_two());
-	    mate_pairs_by_rg[i].push_back(read_pairs[best_index].aln_one());
-	  }
-	}
-	best_index  = j; // Update index for new set of duplicates
-	include_rev = false;
+        save_best_pair(group_begin, j, best_index);
+        group_begin = best_index = j;
       }
     }
-
-    // Keep best pair for last set of duplicates
-    if (read_pairs[best_index].single_ended())
-      unpaired_strs_by_rg[i].push_back(read_pairs[best_index].aln_one());
-    else {
-      paired_strs_by_rg[i].push_back(read_pairs[best_index].aln_one());
-      mate_pairs_by_rg[i].push_back(read_pairs[best_index].aln_two());
-      if (include_rev){
-	dup_count--;
-	paired_strs_by_rg[i].push_back(read_pairs[best_index].aln_two());
-	mate_pairs_by_rg[i].push_back(read_pairs[best_index].aln_one());
-      }
-    }
+    save_best_pair(group_begin, read_pairs.size(), best_index);
   }
+
   logger << "Removed " << dup_count << " sets of PCR duplicate reads" << std::endl;
 }

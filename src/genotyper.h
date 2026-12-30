@@ -28,8 +28,16 @@ class Genotyper {
   std::vector<std::string> sample_names_;      // List of sample names
   std::map<std::string, int> sample_indices_;  // Mapping from sample name to index
 
-  // Iterates through samples and then through allele_1 and allele_2
-  double* log_sample_posteriors_; 
+  // EM revisits all samples during training. Sequence genotyping only
+  // needs the chosen haplotypes and per-repeat marginals after scoring.
+  double* log_sample_posteriors_;
+  struct RepeatPosteriors {
+    int variants = 0;
+    std::vector<int> allele;
+    std::vector<std::vector<double>> total;
+  };
+  std::vector<std::pair<int, int>> optimal_haplotypes_;
+  std::vector<double> hap_phased_, hap_unphased_;
 
   // Iterates through reads and then alleles by their indices
   double* log_aln_probs_;
@@ -76,7 +84,10 @@ class Genotyper {
   }
 
   // Determine the genotype associated with each sample based on the current genotype posteriors
-  void get_optimal_haplotypes(std::vector< std::pair<int, int> >& gts) const;
+  void get_optimal_haplotypes(std::vector< std::pair<int, int> >& gts) const {
+    assert(gts.empty());
+    gts = optimal_haplotypes_;
+  }
 
  public:
   Genotyper(bool haploid,
@@ -138,7 +149,7 @@ class Genotyper {
 
   double calc_gl_diff(const std::vector<double>& gls, int gt_a, int gt_b) const;
 
-  void extract_genotypes_and_likelihoods(int num_variants, std::vector<int>& hap_to_allele,
+  void extract_genotypes_and_likelihoods(const RepeatPosteriors& repeat,
 					 std::vector< std::pair<int,int>  >& best_haplotypes,
 					 std::vector< std::pair<int,int>  >& best_gts,
 					 std::vector<double>& log_phased_posteriors,     std::vector<double>& log_unphased_posteriors,

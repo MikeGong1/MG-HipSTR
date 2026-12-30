@@ -1,6 +1,7 @@
 #include <sstream>
 
 #include "bam_io.h"
+#include "cpu_kernels.h"
 #include "error.h"
 #include "stringops.h"
 
@@ -11,24 +12,68 @@ std::string BuildCigarString(const std::vector<CigarOp>& cigar_data){
   return cigar_string.str();
 }
 
+namespace {
+void decode_scalar(int n, const uint8_t* seq, const uint8_t* qual, char* bases, char* scores) {
+  for (int i = 0; i < n; ++i) {
+    bases[i] = HTSLIB_INT_TO_BASE[bam_seqi(seq, i)];
+    scores[i] = static_cast<char>(qual[i] + 33);
+  }
+}
+
+#ifdef HIPSTR_X86
+// Expand each BAM byte to a little-endian word [high nibble, low nibble].
+// Each 128-bit shuffle lane has its own copy of HipSTR's 16-symbol table.
+__attribute__((target("avx2")))
+void decode_avx2(int n, const uint8_t* seq, const uint8_t* qual, char* bases, char* scores) {
+  const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+      reinterpret_cast<const __m128i*>(HTSLIB_INT_TO_BASE)));
+  int i = 0;
+  for (; i <= n - 32; i += 32) {
+    const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(seq + i / 2));
+    const auto p = _mm256_cvtepu8_epi16(bytes);
+    const auto idx = _mm256_or_si256(_mm256_srli_epi16(p, 4),
+        _mm256_slli_epi16(_mm256_and_si256(p, _mm256_set1_epi16(15)), 8));
+    const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qual + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(bases + i), _mm256_shuffle_epi8(lut, idx));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(scores + i), _mm256_add_epi8(q, _mm256_set1_epi8(33)));
+  }
+  decode_scalar(n - i, seq + i / 2, qual + i, bases + i, scores + i);
+}
+
+__attribute__((target("avx512f,avx512bw")))
+void decode_avx512(int n, const uint8_t* seq, const uint8_t* qual, char* bases, char* scores) {
+  const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
+      reinterpret_cast<const __m128i*>(HTSLIB_INT_TO_BASE)));
+  for (int i = 0; i < n; i += 64) {
+    const int count = std::min(64, n - i);
+    const __mmask64 lanes = UINT64_MAX >> (64 - count);
+    const __mmask64 pairs = (uint64_t(1) << ((count + 1) / 2)) - 1;
+    const auto bytes = _mm512_maskz_loadu_epi8(pairs, seq + i / 2);
+    const auto p = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(bytes));
+    const auto idx = _mm512_or_si512(_mm512_srli_epi16(p, 4),
+        _mm512_slli_epi16(_mm512_and_si512(p, _mm512_set1_epi16(15)), 8));
+    const auto q = _mm512_maskz_loadu_epi8(lanes, qual + i);
+    _mm512_mask_storeu_epi8(bases + i, lanes, _mm512_shuffle_epi8(lut, idx));
+    _mm512_mask_storeu_epi8(scores + i, lanes, _mm512_add_epi8(q, _mm512_set1_epi8(33)));
+  }
+}
+#endif
+}  // namespace
+
 void BamAlignment::ExtractSequenceFields(){
   int32_t length = b_->core.l_qseq;
-  bases_         = std::string(length, ' ');
-  qualities_     = std::string(length, ' '); 
+  bases_.resize(length);
+  qualities_.resize(length);
   if (length == 0)
     return;
-  
-  // Rebuild the quality string
-  // 33 is the reference point for the quality encoding
-  uint8_t* quals = bam_get_qual(b_);
-  for (int32_t i = 0; i < length; ++i)
-    qualities_[i] = (char)(quals[i] + 33);
-  
-  // Rebuild the sequenced bases string
-  uint8_t *bases = bam_get_seq(b_);
-  for (int32_t i = 0; i < length; ++i)
-    bases_[i] = HTSLIB_INT_TO_BASE[bam_seqi(bases, i)];
-  
+
+  auto decode = decode_scalar;
+#ifdef HIPSTR_X86
+  if (hipcpu::tier() == hipcpu::AVX512) decode = decode_avx512;
+  else if (hipcpu::tier() == hipcpu::AVX2) decode = decode_avx2;
+#endif
+  decode(length, bam_get_seq(b_), bam_get_qual(b_), &bases_[0], &qualities_[0]);
+
   // Rebuild the CIGAR operations
   int32_t num_cigar_ops = b_->core.n_cigar;
   uint32_t* cigars      = bam_get_cigar(b_);
@@ -124,6 +169,106 @@ BamCramReader::BamCramReader(const std::string& path, std::string fasta_path)
   cram_done_       = false;
 }
 
+// This reader is used only for the supplied locus windows. Ask the bundled
+// HTSlib for each exact seek result before releasing the full CRAI (including
+// nested slices). cram_seek_to_refpos consumes only the container offset.
+// Consecutive starts mapping to one container share a closed search interval.
+void BamCramReader::PlanCram(const CramStarts& starts, refs_t*& references){
+  if (!in_->is_cram) return;
+  auto fd = in_->fp.cram;
+  int roots = 1;
+  for (const auto& chr : starts)
+    roots = std::max(roots, header_->ref_id(chr.first) + 2);
+  auto compact = static_cast<cram_index*>(calloc(roots, sizeof(cram_index)));
+  if (!compact) printErrorAndDie("Cannot allocate CRAM index");
+  cram_ranges_.resize(roots-1);
+  for (const auto& chr : starts){
+    int tid = header_->ref_id(chr.first);
+    if (tid < 0) continue; // verify_chromosomes reports missing references.
+    auto& ranges = cram_ranges_[tid];
+    const cram_index* entry = nullptr;
+    for (int32_t pos : chr.second){
+      // Starts are ordered. The first overlapping HTSlib entry remains
+      // the first until its inclusive end, even with nested slices.
+      if (!entry || pos > entry->end)
+        entry = cram_index_query(fd, tid, pos, nullptr);
+      if (!entry) continue;
+      if (ranges.ends.empty() || ranges.offsets.back() != entry->offset){
+        ranges.ends.push_back(pos);
+        ranges.offsets.push_back(entry->offset);
+      } else ranges.ends.back() = pos;
+    }
+    if (ranges.ends.empty()) continue;
+    ranges.ends.shrink_to_fit();
+    ranges.offsets.shrink_to_fit();
+    auto& root = compact[tid + 1];
+    root.refid = tid;
+    root.nslice = root.nalloc = 1;
+    root.e = static_cast<cram_index*>(calloc(1, sizeof(cram_index)));
+    if (!root.e) printErrorAndDie("Cannot allocate CRAM entry");
+    root.e->refid = tid;
+  }
+  cram_index_free(fd);
+  fd->index = compact;
+  fd->index_sz = roots;
+
+  // All files have the same validated sequence dictionary and FASTA. Keep
+  // the original header for HTSlib's M5/UR lookup if any entry lacks an FAI
+  // length. Otherwise decoding needs only sort order, SQ lengths and RG IDs.
+  for (int i = 0; i < fd->header->nref; ++i)
+    if (i >= fd->refs->nref || !fd->refs->ref_id[i] || !fd->refs->ref_id[i]->length) return;
+  if (!references) references = fd->refs;
+  else {
+    // Share FAI metadata while preserving the single-threaded, slice-sized
+    // reference requests. CRAM_OPT_SHARED_REF alone loads entire chromosomes.
+    int whole = fd->shared_ref;
+    cram_set_option(fd, CRAM_OPT_SHARED_REF, references);
+    fd->shared_ref = whole;
+  }
+  auto old = fd->header;
+  auto header = sam_hdr_new();
+  if (!header) printErrorAndDie("Cannot allocate CRAM decoder header");
+  header->sort_order = old->sort_order;
+  std::swap(header->ref, old->ref);
+  std::swap(header->nref, old->nref);
+  std::swap(header->ref_hash, old->ref_hash);
+  std::swap(header->rg, old->rg);
+  std::swap(header->nrg, old->nrg);
+  std::swap(header->rg_hash, old->rg_hash);
+  for (int i = 0; i < header->nref; ++i){
+    header->ref[i].ty = nullptr;
+    header->ref[i].tag = nullptr;
+  }
+  for (int i = 0; i < header->nrg; ++i){
+    header->rg[i].ty = nullptr;
+    header->rg[i].tag = nullptr;
+  }
+  fd->header = header;
+  sam_hdr_free(old);
+}
+
+// The single-region HTSlib 1.9 iterator reads the container offset in
+// cram_seek_to_refpos, before it returns. No iterator retains this entry.
+void BamCramReader::select_cram_offset(int tid, int32_t pos){
+  const auto& ranges = cram_ranges_[tid];
+  if (ranges.ends.empty()) return;  // This reference has no aligned slices.
+  auto it = std::lower_bound(ranges.ends.begin(), ranges.ends.end(), pos);
+  assert(it != ranges.ends.end());
+  auto& entry = *in_->fp.cram->index[tid + 1].e;
+  entry.start = pos;
+  entry.end = *it;
+  entry.offset = ranges.offsets[it-ranges.ends.begin()];
+}
+
+// SetRegion can reuse a slice only if its end is beyond the next start.
+// With sorted windows even a skipped checkpoint cannot move that start back.
+void BamCramReader::FinishRegion(int32_t next_start){
+  if (!in_->is_cram || !iter_) return;
+  auto ctr = in_->fp.cram->ctr;
+  if (ctr && ctr->slice && ctr->slice->ref_end <= next_start)
+    clear_cram_data_structures();
+}
+
 BamCramReader::~BamCramReader(){
   if (!shared_header_){
     bam_hdr_destroy(hdr_);
@@ -139,6 +284,7 @@ BamCramReader::~BamCramReader(){
 }
 
 bool BamCramReader::SetChromosome(const std::string& chrom){
+  consumed_end_ = 0;
   iter_            = sam_itr_querys(idx_, hdr_, chrom.c_str());
   chrom_           = chrom;
   min_offset_      = 0;
@@ -167,7 +313,12 @@ bool BamCramReader::SetRegion(const std::string& chrom, int32_t start, int32_t e
       cram_container *ctr = in_->fp.cram->ctr;
       if (ctr->slice != NULL){
 	cram_slice *slice = ctr->slice;
-	if (slice->ref_start+1 < first_aln_.Position() && slice->ref_end > start){
+        // HTSlib tests cr.aend < range.start. Once even the lookahead
+        // record ends before the new range, no consumed record can reappear.
+        if (consumed_end_ <= start && slice->ref_end > start && !iter_->finished){
+          in_->fp.cram->range.start = start+1;
+          can_reuse = true;
+        } else if (slice->ref_start+1 < first_aln_.Position() && slice->ref_end > start){
 	  can_reuse     = true;
 	  // When the min_offset_ is 0, we set it to 1 as 0 is the unset value. We therefore undo that change here
 	  // If the offset really was 1, we'll simply consider 1 more alignment that won't overlap the region
@@ -200,16 +351,18 @@ bool BamCramReader::SetRegion(const std::string& chrom, int32_t start, int32_t e
     iter_ = NULL;
   }
 
-  // For CRAM files, as we try to reuse the iterator for future regions, we cannot set an end coordinate
-  // Otherwise, the CRAM container will be freed after reading the last alignment in the current region
-  std::stringstream region;
-  if (in_->is_cram)
-    region << chrom << ":" << start+1;
-  else
+  consumed_end_ = 0;
+  // Preserve the open-ended CRAM range so the next window can reuse
+  // the decoded slice. Use the same reference lookup as sam_itr_querys.
+  if (in_->is_cram) {
+    const int tid = sam_hdr_name2ref(in_->fp.cram->header, chrom.c_str());
+    if (tid >= 0 && !cram_ranges_.empty()) select_cram_offset(tid, start+1);
+    iter_ = tid < 0 ? nullptr : sam_itr_queryi(idx_, tid, start, INT32_MAX);
+  } else {
+    std::stringstream region;
     region << chrom << ":" << start+1 << "-" << end;
-
-  std::string region_str = region.str();
-  iter_ = sam_itr_querys(idx_, hdr_, region_str.c_str());
+    iter_ = sam_itr_querys(idx_, hdr_, region.str().c_str());
+  }
   if (iter_ != NULL){
     chrom_     = chrom;
     start_     = start;
@@ -242,6 +395,29 @@ bool BamCramReader::SetRegion(const std::string& chrom, int32_t start, int32_t e
   }
 }
 
+// Only inspect already decoded records in this slice. The first record
+// and the one past end_ still go through the original HTSlib iterator so
+// the cursor used by the next SetRegion call is preserved.
+void BamCramReader::SkipDiscarded(const CandidateWindow& window){
+  if (!in_->is_cram || !min_offset_) return;
+  auto fd = in_->fp.cram;
+  if (!fd->ctr || !fd->ctr->slice) return;
+  auto s = fd->ctr->slice;
+  while (s->curr_rec < s->max_rec){
+    const auto& r = s->crecs[s->curr_rec];
+    const int32_t pos = r.apos-1;
+    if (r.ref_id != fd->range.refid || r.apos > fd->range.end || pos > end_+1) break;
+    // On one mapped M operation, bam_endpos is exactly pos + op length.
+    // Leave every other CIGAR (including CG expansion) to sam_itr_next.
+    if (r.ncigar != 1 || (r.flags & BAM_FUNMAP)) break;
+    const uint32_t op = s->cigar[r.cigar];
+    if (bam_cigar_op(op) != BAM_CMATCH) break;
+    if (!window.discard(r.flags, pos, pos+bam_cigar_oplen(op), r.mate_pos-1, r.len)) break;
+    consumed_end_ = std::max(consumed_end_, r.aend);
+    ++s->curr_rec;
+  }
+}
+
 bool BamCramReader::GetNextAlignment(BamAlignment& aln){
   if (iter_ == NULL) return false;
   if (cram_done_)    return false;
@@ -253,6 +429,10 @@ bool BamCramReader::GetNextAlignment(BamAlignment& aln){
   }
 
   int ret = sam_itr_next(in_, iter_, aln.b_);
+  if (ret >= 0 && in_->is_cram){
+    auto slice = in_->fp.cram->ctr->slice;
+    consumed_end_ = std::max(consumed_end_, slice->crecs[slice->curr_rec-1].aend);
+  }
   if ((ret < 0) || aln.b_->core.pos > end_+1){
     if (ret < -1)
       printErrorAndDie("Invalid record encountered in " + path_ + ". Please ensure the BAM/CRAM is not truncated and is properly formatted");
@@ -299,7 +479,8 @@ bool BamCramReader::GetNextAlignment(BamAlignment& aln){
 
 
 
-bool BamCramMultiReader::SetRegion(const std::string& chrom, int32_t start, int32_t end){
+bool BamCramMultiReader::SetRegion(const std::string& chrom, int32_t start, int32_t end, int32_t next_start){
+  next_start_ = next_start;
   aln_heap_.clear();
   chrom_ = chrom;
   start_ = start;
@@ -311,15 +492,13 @@ bool BamCramMultiReader::SetRegion(const std::string& chrom, int32_t start, int3
       if (bam_readers_[reader_index]->GetNextAlignment(cached_alns_[reader_index]))
 	aln_heap_.push_back(std::pair<int32_t, int32_t>(-cached_alns_[reader_index].Position(), reader_index));
     }
-    reader_unset_ = std::vector<bool>(bam_readers_.size(), false);
   }
   else if (merge_type_ == ORDER_ALNS_BY_FILE){
-    for (int32_t reader_index = 0; reader_index < bam_readers_.size(); reader_index++){
-      // We avoid doing any region setting here and instead will set it when the first call to GetNextAlignment() requires the reader's data
-      // For CRAMs, setting the region for all files will load all of their containers into memory
-      aln_heap_.push_back(std::pair<int32_t, int32_t>(-reader_index, reader_index));
-    }
-    reader_unset_ = std::vector<bool>(bam_readers_.size(), true);
+    // File order is already a total order. Open regions lazily and retain
+    // the existing one-record lookahead, including on early termination.
+    next_file_ = 0;
+    buffered_ = false;
+    return true;
   }
   else
     printErrorAndDie("Invalid merge order in SetRegion()");
@@ -327,34 +506,47 @@ bool BamCramMultiReader::SetRegion(const std::string& chrom, int32_t start, int3
   return true;
 }
 
-bool BamCramMultiReader::GetNextAlignment(BamAlignment& aln){
+bool BamCramMultiReader::GetNextAlignment(BamAlignment& aln, const CandidateWindow* window){
+  if (merge_type_ == ORDER_ALNS_BY_FILE){
+    while (next_file_ < bam_readers_.size()){
+      auto reader = bam_readers_[next_file_];
+      auto& record = cached_alns_[next_file_];
+      if (!buffered_){
+        if (!reader->SetRegion(chrom_, start_, end_)){
+          ++next_file_;
+          return false;
+        }
+        if (!reader->GetNextAlignment(record)){
+          reader->FinishRegion(next_start_);
+          ++next_file_;
+          continue;
+        }
+      }
+      const bool reject = window && window->discard(record);
+      if (reject) reader->SkipDiscarded(*window);
+      else aln.take_record(record);
+      buffered_ = reader->GetNextAlignment(record);
+      if (!buffered_){
+        reader->FinishRegion(next_start_);
+        ++next_file_;
+      }
+      if (!reject) return true;
+    }
+    return false;
+  }
+
   if (aln_heap_.empty())
     return false;
   std::pop_heap(aln_heap_.begin(), aln_heap_.end());
   int32_t reader_index = aln_heap_.back().second;
   aln_heap_.pop_back();
 
-  // Sometimes we don't set a reader's region until invoking GetNextAlignment() to reduce memory usage
-  if (reader_unset_[reader_index]){
-    reader_unset_[reader_index] = false;
-    if (!bam_readers_[reader_index]->SetRegion(chrom_, start_, end_))
-      return false;
-    if (!bam_readers_[reader_index]->GetNextAlignment(cached_alns_[reader_index]))
-      return GetNextAlignment(aln);
-  }
-
   // Assign optimal alignment to provided reference
   aln = cached_alns_[reader_index];
 
   // Add reader's next alignment to the cache
   if (bam_readers_[reader_index]->GetNextAlignment(cached_alns_[reader_index])){
-    if (merge_type_ == ORDER_ALNS_BY_POSITION)
-      aln_heap_.push_back(std::pair<int32_t, int32_t>(-cached_alns_[reader_index].Position(), reader_index));
-    else if (merge_type_ == ORDER_ALNS_BY_FILE)
-      aln_heap_.push_back(std::pair<int32_t, int32_t>(-reader_index, reader_index));
-    else
-      printErrorAndDie("Invalid merge order in GetNextAlignment()");
-
+    aln_heap_.push_back(std::pair<int32_t, int32_t>(-cached_alns_[reader_index].Position(), reader_index));
     std::push_heap(aln_heap_.begin(), aln_heap_.end());
   }
   return true;

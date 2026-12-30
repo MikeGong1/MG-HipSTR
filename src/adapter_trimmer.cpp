@@ -5,7 +5,7 @@
 
 #include "adapter_trimmer.h"
 #include "error.h"
-#include "zalgorithm.h"
+#include "cpu_kernels.h"
 
 void AdapterTrimmer::init(){
   assert(MIN_OVERLAP > 0);
@@ -50,94 +50,87 @@ std::string AdapterTrimmer::reverse_complement(const std::string& pattern){
   return res.str();
 }
 
-int64_t AdapterTrimmer::trim_five_prime(BamAlignment& aln, const std::vector<std::string>& adapters){
-  const std::string& bases = aln.QueryBases();
-  const int read_length    = bases.size();
+namespace {
+// Offsets are measured inward from the end being kept. Both directions
+// therefore search for the smallest offset (the largest trim). An overhang
+// contributes neither bases nor mismatches to the original error test.
+bool adapter_match(const std::string& read, const std::string& adapter, int anchor, bool five) {
+  int length = std::min<int>(adapter.size(), five ? anchor+1 : read.size()-anchor);
+  int mismatches = 0;
+  for (int k=0; k<length; ++k) {
+    const char a = adapter[five ? adapter.size()-1-k : k];
+    const char b = read[five ? anchor-k : anchor+k];
+    // AdapterTrimmer::init validates both adapter strings as ASCII DNA.
+    if ((a | 32) != (b | 32) && ++mismatches > 1) return false;
+  }
+  return !mismatches || 1.0/length < AdapterTrimmer::MAX_ERROR_RATE;
+}
 
-  // Identify the rightmost trimming index across all adapters
-  int trim_index = -1;
-  std::vector<int> prefix_matches_internal, prefix_matches_external, suffix_matches_internal;
-  for (auto adapter_iter = adapters.begin(); adapter_iter != adapters.end(); ++adapter_iter){
-    const int adapter_length = adapter_iter->size();
+#ifdef HIPSTR_X86
+// One lane per candidate anchor. More than one mismatch in the common
+// overlap cannot be rescued by a longer match, even with a free overhang.
+__attribute__((target("avx512f,avx512bw")))
+uint64_t possible_anchors(const std::string& read, const std::string& adapter,
+                          int low, int count, bool five) {
+  uint64_t exact = UINT64_MAX >> (64-count), one = 0;
+  const int common = std::min<int>(adapter.size(),AdapterTrimmer::MIN_OVERLAP);
+  for (int k=0; k<common; ++k) {
+    const char a = adapter[five ? adapter.size()-1-k : k];
+    const int start = five ? low-k : low+k;
+    const auto b = _mm512_maskz_loadu_epi8(exact | one,read.data()+start);
+    const auto eq = _mm512_cmpeq_epi8_mask(_mm512_or_si512(b,_mm512_set1_epi8(32)),
+                                            _mm512_set1_epi8(a | 32));
+    one = (one & eq) | (exact & ~eq);
+    exact &= eq;
+  }
+  return exact | one;
+}
+#endif
 
-    // Adapter is pattern while bases are what we're searching in
-    ZAlgorithm::GetPrefixMatchCounts(*adapter_iter, bases, prefix_matches_internal);
-    ZAlgorithm::GetSuffixMatchCounts(*adapter_iter, bases, suffix_matches_internal);
-
-    // Head of bases is the pattern while adapter is what we're searching in
-    int req_bases = (bases.size() < adapter_length ? bases.size() : adapter_length);
-    ZAlgorithm::GetPrefixMatchCounts(bases.substr(0, req_bases), *adapter_iter, prefix_matches_external);
-
-    for (int index = read_length - 1; index >= MIN_OVERLAP - 1; --index){
-      int max_match = std::min(adapter_length, index+1);
-
-      // Check if a full match or 1 mismatch configuration exists      
-      bool valid = (suffix_matches_internal[index] == max_match);
-      if (!valid && 1.0/max_match < MAX_ERROR_RATE){
-	if (max_match < adapter_length) // Adapter left-side overhang
-	  valid = ((suffix_matches_internal[index] + 1 + prefix_matches_external[adapter_length-max_match]) == max_match);
-	else // Adapter fully inside of read sequence
-	  valid = ((suffix_matches_internal[index] + 1 + prefix_matches_internal[index-adapter_length+1]) == adapter_length);
+int adapter_trim(const std::string& read, const std::vector<std::string>& adapters, bool five) {
+  const int n = read.size(), limit = n-AdapterTrimmer::MIN_OVERLAP+1;
+  int best = 0;
+  for (const auto& adapter : adapters) {
+    for (int offset=0; offset<limit && n-offset>best; ) {
+#ifdef HIPSTR_X86
+      if (hipcpu::tier() == hipcpu::AVX512) {
+        int count = std::min(64,limit-offset);
+        int low = five ? n-offset-count : offset;
+        uint64_t possible = possible_anchors(read,adapter,low,count,five);
+        while (possible) {
+          int lane = five ? 63-__builtin_clzll(possible) : __builtin_ctzll(possible);
+          if (adapter_match(read,adapter,low+lane,five)) {
+            best = std::max(best,five ? low+lane+1 : n-low-lane);
+            break;
+          }
+          possible &= ~(uint64_t(1) << lane);
+        }
+        if (possible) break;
+        offset += count;
+        continue;
       }
-
-      if (valid){
-	if (index > trim_index)
-	  trim_index = index;
-	break;
+#endif
+      if (adapter_match(read,adapter,five ? n-1-offset : offset,five)) {
+        best = n-offset;
+        break;
       }
+      ++offset;
     }
   }
+  return best;
+}
+} // namespace
 
-  // Trim the bases
-  if (trim_index >= 0)
-    aln.TrimNumBases(trim_index+1, 0);
-
-  return trim_index+1;
+int64_t AdapterTrimmer::trim_five_prime(BamAlignment& aln, const std::vector<std::string>& adapters){
+  int count = adapter_trim(aln.QueryBases(),adapters,true);
+  if (count) aln.TrimNumBases(count,0);
+  return count;
 }
 
 int64_t AdapterTrimmer::trim_three_prime(BamAlignment& aln, const std::vector<std::string>& adapters){
-  const std::string& bases = aln.QueryBases();
-  const int read_length    = bases.size();
-
-  // Identify the leftmost trimming index across all adapters
-  int trim_index = read_length;
-  std::vector<int> prefix_matches_internal, suffix_matches_internal, suffix_matches_external;
-  for (auto adapter_iter = adapters.begin(); adapter_iter != adapters.end(); ++adapter_iter){
-    const int adapter_length = adapter_iter->size();
-
-    // Adapter is pattern while bases are what we're searching in
-    ZAlgorithm::GetPrefixMatchCounts(*adapter_iter, bases, prefix_matches_internal);
-    ZAlgorithm::GetSuffixMatchCounts(*adapter_iter, bases, suffix_matches_internal);
-
-    // Tail end of bases is the pattern while adapter is what we're searching in
-    int req_bases = (bases.size() < adapter_length ? bases.size() : adapter_length);
-    ZAlgorithm::GetSuffixMatchCounts(bases.substr(bases.size()-req_bases), *adapter_iter, suffix_matches_external);
-
-    for (int index = 0; index <= read_length-MIN_OVERLAP; ++index){
-      int max_match = std::min(adapter_length, read_length-index);
-
-      // Check if a full match or 1 mismatch configuration exists
-      bool valid = (prefix_matches_internal[index] == max_match);
-      if (!valid && 1.0/max_match < MAX_ERROR_RATE){
-	if (max_match < adapter_length) // Adapter right-side overhang
-	  valid = ((prefix_matches_internal[index] + 1 + suffix_matches_external[max_match-1]) == max_match);
-	else // Adapter fully inside of read sequence
-	  valid = ((prefix_matches_internal[index] + 1 + suffix_matches_internal[index+adapter_length-1]) == adapter_length);
-      }
-
-      if (valid){
-	if (index < trim_index)
-	  trim_index = index;
-	break;
-      }
-    }
-  }
-  
-  // Trim the bases
-  if (trim_index < read_length)
-    aln.TrimNumBases(0, read_length-trim_index);
-
-  return read_length-trim_index;
+  int count = adapter_trim(aln.QueryBases(),adapters,false);
+  if (count) aln.TrimNumBases(0,count);
+  return count;
 }
 
 void AdapterTrimmer::trim_adapters(BamAlignment& aln){

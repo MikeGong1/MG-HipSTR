@@ -18,9 +18,9 @@ class StutterAlignerClass {
   int num_insertions_, num_deletions_;
   int max_insertion_,  max_deletion_;
 
-  double* ins_probs_;
-  double* del_probs_;
-  double* match_probs_;
+  std::vector<double> ins_probs_, del_probs_, match_probs_, partial_ins_;
+  int loaded_len_;
+  std::vector<double> values8_, scores8_;
  
   double align_no_artifact_reverse(const int offset);
   
@@ -74,9 +74,6 @@ class StutterAlignerClass {
     if (max_deletion_ == 0) // We require this for insertion calculations
       upstream_match_lengths_.push_back(block_seq.empty() ? 0 : num_upstream_matches(block_seq, period));
 
-    ins_probs_   = NULL;
-    del_probs_   = NULL;
-    match_probs_ = NULL;
   }
 
   ~StutterAlignerClass(){
@@ -89,10 +86,11 @@ class StutterAlignerClass {
       delete [] upstream_match_lengths_[i];
     upstream_match_lengths_.clear();
 
-    delete [] ins_probs_;
-    delete [] del_probs_;
-    delete [] match_probs_;
   }
+
+  int score_offsets8(const char* seq, const double* wrong, const double* correct,
+                     const double* previous, const double* priors, int first_change,
+                     double impossible, double* match, int* sizes, int* positions);
 
   void load_read(const int base_seq_len,       const char* base_seq,
 		 const double* base_log_wrong, const double* base_log_correct);

@@ -78,6 +78,9 @@ class SeqStutterGenotyper : public Genotyper {
   std::pair<int,int> get_alleles(const Region& region, int block_index, const std::string& chrom_seq,
 				 int32_t& pos, std::vector<std::string>& alleles);
 
+  std::vector<RepeatPosteriors> repeats_;
+  double score_sample(size_t begin, size_t end, std::vector<double>& scores) const;
+  void score_samples();
   void debug_sample(int sample_index, std::ostream& logger);
   
   // Modify the internal structures to remove the alleles at the associated indices

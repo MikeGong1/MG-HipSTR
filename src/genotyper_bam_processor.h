@@ -25,6 +25,9 @@
 
 class GenotyperBamProcessor : public SNPBamProcessor {
 private:
+  bool begin_locus(size_t index, const Region& region){ return vcf_writer_.begin_locus(index, region); }
+  void commit_locus(const std::string& status){ vcf_writer_.commit_locus(status); }
+
   // Counter for when too few/many reads are available for stutter training/genotyping
   int too_few_reads_, too_many_reads_;
 
@@ -138,6 +141,10 @@ public:
   double locus_left_aln_time() const { return locus_left_aln_time_; }
   double total_genotype_time() const { return total_genotype_time_; }
   double locus_genotype_time() const { return locus_genotype_time_; }
+
+  void set_checkpoint_dir(const std::string& directory){ vcf_writer_.set_checkpoint_dir(directory); }
+  bool checkpoint_enabled() const { return vcf_writer_.checkpoint_enabled(); }
+  bool checkpoint_has_side_outputs() const { return output_stutter_models_ || output_viz_; }
 
   void add_haploid_chrom(std::string chrom){ haploid_chroms_.insert(chrom); }
   bool has_default_stutter_model() const   { return def_stutter_model_ != NULL; }

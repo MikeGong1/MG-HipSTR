@@ -6,6 +6,7 @@
 
 #include "../error.h"		    
 #include "NeedlemanWunsch.h"
+#include "../cpu_kernels.h"
 
 class IndelTracker {
 private:
@@ -203,8 +204,7 @@ namespace NeedlemanWunsch {
     float s1, s2, s3;
     int c;
 
-    std::vector<int> ref_base_ints, read_base_ints;
-    ref_base_ints.reserve(L1); read_base_ints.reserve(L2);
+    std::vector<int> ref_base_ints(L1), read_base_ints(L2);
     for (unsigned int i = 0; i < refseq.size(); i++)
       ref_base_ints[i] = base_to_int(refseq[i]);
     for (unsigned int i = 0; i < readseq.size(); i++)
@@ -245,12 +245,13 @@ namespace NeedlemanWunsch {
     }
   }
 
-  void traceAlignment(int best_col, 
-		      int best_type, 
+  template<class Trace>
+  void traceAlignment(int best_col,
+		      int best_type,
 		      int L1, int L2,
-		      std::vector<int>& traceM, 
-		      std::vector<int>& traceIref, 
-		      std::vector<int>& traceIread,
+		      const Trace& traceM,
+		      const Trace& traceIref,
+		      const Trace& traceIread,
 		      const std::string& refseq, 
 		      const std::string& readseq,
 		      std::string& ref_seq_al, 
@@ -377,9 +378,112 @@ namespace NeedlemanWunsch {
   }
 
 
+#ifdef HIPSTR_X86
+  // A diagonal is contiguous in read coordinates. Keep two predecessor
+  // diagonals and pack the three independent traceback choices into one byte.
+  struct DiagonalTrace {
+    const std::vector<uint8_t>& trace;
+    const std::vector<size_t>& offsets;
+    int cols, shift;
+    int operator[](int index) const {
+      int row = index / cols, col = index % cols;
+      return (trace[offsets[row+col]+row] >> shift) & 3;
+    }
+  };
+
+  __attribute__((target("avx512f,avx512bw,avx512vl")))
+  static inline __m512 best16(__m512 x, __m512 y, __m512 z, __m512i& trace) {
+    // bestIndex breaks ties in order M, Iread, Iref.
+    const auto yz = _mm512_max_ps(y,z);
+    const auto take_y = _mm512_cmp_ps_mask(y,z,_CMP_GT_OQ);
+    const auto take_x = _mm512_cmp_ps_mask(x,yz,_CMP_GE_OQ);
+    const auto type = _mm512_mask_blend_epi32(take_y, _mm512_set1_epi32(2), _mm512_set1_epi32(1));
+    trace = _mm512_maskz_mov_epi32(~take_x, type);
+    return _mm512_mask_blend_ps(take_x,yz,x);
+  }
+
+  __attribute__((target("avx512f,avx512bw,avx512vl")))
+  static bool align16(const std::string& ref, const std::string& read,
+                      std::string& ref_al, std::string& read_al, float* score,
+                      std::vector<CigarOp>& cigar, bool penalty) {
+    const int cols = ref.size()+1, rows = read.size()+1;
+    std::vector<int> x(cols-1), y(rows-1);
+    for (int j = 1; j < cols; ++j) x[cols-1-j] = base_to_int(ref[j-1]);
+    for (int i = 1; i < rows; ++i) y[i-1] = base_to_int(read[i-1]);
+    std::vector<uint8_t> trace(size_t(rows)*cols);
+    std::vector<size_t> offsets(rows+cols-1);
+    std::vector<float> work(9*size_t(rows));
+    const auto open = _mm512_set1_ps(GAPOPEN), extend = _mm512_set1_ps(GAPEXTEND);
+    const auto unknown = _mm512_set1_epi32(4);
+    int best_col = -1, best_type = -1;
+    float best = -LARGE;
+    size_t used = 0;
+    for (int d = 0; d < rows+cols-1; ++d) {
+      int first = std::max(0,d-cols+1), last = std::min(rows-1,d);
+      offsets[d] = used - first;
+      used += last - first + 1;
+      float* cur = work.data() + (d%3)*3*rows;
+      const float* prev = work.data() + ((d+2)%3)*3*rows;
+      const float* diag = work.data() + ((d+1)%3)*3*rows;
+      if (d < cols) {
+        cur[0] = d == 0 ? 0.0f : -LARGE;
+        cur[rows] = d == 0 ? -LARGE : (penalty ? -GAPOPEN-(d-1)*GAPEXTEND : 0.0f);
+        cur[2*rows] = -LARGE;
+        trace[offsets[d]] = 1 << 2;
+      }
+      if (d > 0 && d < rows) {
+        cur[d] = cur[rows+d] = -LARGE;
+        cur[2*rows+d] = -GAPOPEN-(d-1)*GAPEXTEND;
+        trace[offsets[d]+d] = 2 << 4;
+      }
+      const int stop = std::min(rows-1,d-1);
+      for (int i = std::max(1,first); i <= stop; i += 16) {
+        const __mmask16 lanes = stop-i >= 15 ? 0xffff : (1u << (stop-i+1))-1;
+        auto rc = _mm512_maskz_loadu_epi32(lanes,x.data()+(cols-1-d+i));
+        auto qc = _mm512_maskz_loadu_epi32(lanes,y.data()+(i-1));
+        auto match = _mm512_cmpeq_epi32_mask(rc,qc) | _mm512_cmpeq_epi32_mask(rc,unknown)
+                   | _mm512_cmpeq_epi32_mask(qc,unknown);
+        auto delta = _mm512_mask_blend_ps(match,_mm512_set1_ps(b),_mm512_set1_ps(a));
+        __m512i t0, t1, t2;
+        auto m = best16(_mm512_maskz_loadu_ps(lanes,diag+i-1),
+                        _mm512_maskz_loadu_ps(lanes,diag+rows+i-1),
+                        _mm512_maskz_loadu_ps(lanes,diag+2*rows+i-1),t0) + delta;
+        auto l = best16(_mm512_maskz_loadu_ps(lanes,prev+i)-open,
+                        _mm512_maskz_loadu_ps(lanes,prev+rows+i)-extend,
+                        _mm512_maskz_loadu_ps(lanes,prev+2*rows+i)-open,t1);
+        auto u = best16(_mm512_maskz_loadu_ps(lanes,prev+i-1)-open,
+                        _mm512_maskz_loadu_ps(lanes,prev+rows+i-1)-open,
+                        _mm512_maskz_loadu_ps(lanes,prev+2*rows+i-1)-extend,t2);
+        _mm512_mask_storeu_ps(cur+i,lanes,m);
+        _mm512_mask_storeu_ps(cur+rows+i,lanes,l);
+        _mm512_mask_storeu_ps(cur+2*rows+i,lanes,u);
+        auto packed = _mm512_or_si512(t0,_mm512_or_si512(_mm512_slli_epi32(t1,2),_mm512_slli_epi32(t2,4)));
+        _mm_mask_storeu_epi8(trace.data()+offsets[d]+i,lanes,_mm512_cvtepi32_epi8(packed));
+      }
+      // The last read row arrives in increasing column order. Only a match
+      // replaces an equally good endpoint, exactly as in findOptimalStop.
+      if (last == rows-1 && (!penalty || d == rows+cols-2)) {
+        const int col = d-last;
+        if (penalty || cur[last] >= best) { best = cur[last]; best_col = col; best_type = 0; }
+        if (cur[rows+last] > best) { best = cur[rows+last]; best_col = col; best_type = 1; }
+        if (cur[2*rows+last] > best) { best = cur[2*rows+last]; best_col = col; best_type = 2; }
+      }
+    }
+    *score = best;
+    traceAlignment(best_col,best_type,cols-1,rows-1,
+                   DiagonalTrace{trace,offsets,cols,0}, DiagonalTrace{trace,offsets,cols,2},
+                   DiagonalTrace{trace,offsets,cols,4}, ref,read,ref_al,read_al,cigar);
+    return cigar.front().Type != 'S' && cigar.back().Type != 'S';
+  }
+#endif
+
   bool Align(const std::string& ref_seq, const std::string& read_seq,
 	     std::string& ref_seq_al, std::string& read_seq_al,
 	     float* score, std::vector<CigarOp>& cigar_list, bool use_ref_end_penalty){
+#ifdef HIPSTR_X86
+    if (hipcpu::tier() == hipcpu::AVX512)
+      return align16(ref_seq,read_seq,ref_seq_al,read_seq_al,score,cigar_list,use_ref_end_penalty);
+#endif
     int L1       = ref_seq.length();
     int L2       = read_seq.length();
     int mat_size = (L1+1)*(L2+1);
@@ -474,8 +578,7 @@ namespace NeedlemanWunsch {
     float s1, s2, s3;
     IndelTracker t1, t2, t3;
 
-    std::vector<int> ref_base_ints, read_base_ints;
-    ref_base_ints.reserve(L1); read_base_ints.reserve(L2);
+    std::vector<int> ref_base_ints(L1), read_base_ints(L2);
     for (unsigned int i = 0; i < refseq.size(); i++)
       ref_base_ints[i] = base_to_int(refseq[i]);
     for (unsigned int i = 0; i < readseq.size(); i++)

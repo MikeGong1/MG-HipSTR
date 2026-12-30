@@ -7,6 +7,7 @@
 
 #include "bgzf_streams.h"
 #include "error.h"
+#include "region.h"
 
 class RecordTuple {
  private:
@@ -26,6 +27,8 @@ class VCFWriter {
  private:
   bgzfostream str_vcf_;
   bool open_;
+  std::string checkpoint_dir_, checkpoint_path_, checkpoint_key_, locus_records_;
+
 
   std::string chrom_;
   std::vector<RecordTuple*> record_heap_;
@@ -72,6 +75,11 @@ class VCFWriter {
       printErrorAndDie("Cannot invoke write_header() on a non-open VCFWriter");
     str_vcf_ << header_text;
   }
+
+  void set_checkpoint_dir(const std::string& directory){ checkpoint_dir_ = directory; }
+  bool checkpoint_enabled() const { return !checkpoint_dir_.empty(); }
+  bool begin_locus(size_t index, const Region& region);
+  void commit_locus(const std::string& status);
 
   void add_vcf_record(const std::string& chrom, int32_t record_pos, const std::string& record_text);
 

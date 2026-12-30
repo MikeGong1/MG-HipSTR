@@ -370,8 +370,8 @@ void SeqStutterGenotyper::add_and_remove_alleles(std::vector< std::vector<int> >
 
   // Copy over the alignment probabilities for old sequences present in the new haplotype
   int new_num_alleles         = updated_haplotype->num_combs();
-  double* fixed_log_aln_probs = new double[num_reads_*new_num_alleles];
-  std::fill_n(fixed_log_aln_probs, num_reads_*new_num_alleles, -100000);
+  double* fixed_log_aln_probs = new double[size_t(num_reads_)*new_num_alleles];
+  std::fill_n(fixed_log_aln_probs, size_t(num_reads_)*new_num_alleles, -100000);
   double* old_log_aln_ptr     = log_aln_probs_;
   double* new_log_aln_ptr     = fixed_log_aln_probs;
   for (unsigned int i = 0; i < num_reads_; ++i){
@@ -408,10 +408,7 @@ void SeqStutterGenotyper::add_and_remove_alleles(std::vector< std::vector<int> >
   }
   trace_cache_ = new_trace_cache;
 
-  // Resize and recalculate the genotype posterior array
-  delete [] log_sample_posteriors_;
-  log_sample_posteriors_ = new double[num_samples_*num_alleles_*num_alleles_];
-  calc_log_sample_posteriors();
+  score_samples();
 }
 
 void SeqStutterGenotyper::remove_alleles(std::vector< std::vector<int> >& allele_indices){
@@ -504,10 +501,74 @@ void SeqStutterGenotyper::init(std::vector<StutterModel*>& stutter_models, const
   initialized_ = build_haplotype(chrom_seq, stutter_models, logger);
   if (initialized_){
     // Allocate the remaining data structures
-    log_sample_posteriors_ = new double[num_samples_*num_alleles_*num_alleles_];
-    log_aln_probs_         = new double[num_reads_*num_alleles_];
+    log_aln_probs_         = new double[size_t(num_reads_)*num_alleles_];
     seed_positions_        = new int[num_reads_];
   }
+}
+
+double SeqStutterGenotyper::score_sample(size_t begin, size_t end, std::vector<double>& scores) const {
+  const size_t n = num_alleles_;
+  std::fill(scores.begin(), scores.end(), log_heterozygous_prior());
+  const double hom = log_homozygous_prior();
+  for (size_t i = 0; i < n; ++i) scores[i*n+i] = hom;
+  if (begin != end)
+    add_haplotype_reads(scores.data(), n, end-begin, log_aln_probs_ + begin*n,
+                         log_p1_ + begin, log_p2_ + begin, read_weights_.data() + begin);
+  const double total = log_sum_exp(scores.data(), scores.data()+scores.size());
+  assert(total <= TOLERANCE);
+  for (double& value : scores) value -= total;
+  return total;
+}
+
+// The constructor groups reads by sample. Finish each sample in the original
+// diplotype order before reusing its matrix. No other sample uses these terms.
+void SeqStutterGenotyper::score_samples() {
+  const clock_t start = clock();
+  const size_t n = num_alleles_;
+  std::vector<double> scores(n*n), maxima;
+  optimal_haplotypes_.resize(num_samples_);
+  hap_phased_.resize(num_samples_);
+  hap_unphased_.resize(num_samples_);
+  repeats_.clear();
+  repeats_.resize(haplotype_->num_blocks());
+  for (size_t b = 0; b < repeats_.size(); ++b) {
+    auto block = haplotype_->get_block(b);
+    if (!block->get_repeat_info()) continue;
+    auto& repeat = repeats_[b];
+    repeat.variants = block->num_options();
+    haps_to_alleles(b, repeat.allele);
+    repeat.total.resize(num_samples_);
+  }
+  size_t end = 0;
+  for (int sample = 0; sample < num_samples_; ++sample) {
+    const size_t begin = end;
+    while (end < num_reads_ && sample_label_[end] == sample) ++end;
+    sample_total_LLs_[sample] = score_sample(begin, end, scores);
+    const size_t best = std::max_element(scores.begin(), scores.end()) - scores.begin();
+    const size_t reverse = (best % n)*n + best/n;
+    optimal_haplotypes_[sample] = std::make_pair(best/n, best%n);
+    hap_phased_[sample] = scores[best];
+    hap_unphased_[sample] = best == reverse ? scores[best] : fast_log_sum_exp(scores[best], scores[reverse]);
+
+    for (auto& repeat : repeats_) {
+      const size_t variants = repeat.variants;
+      if (!variants) continue;
+      auto& total = repeat.total[sample];
+      total.resize(variants*variants);
+      maxima.assign(total.size(), -DBL_MAX/2);
+      for (size_t i = 0; i < n; ++i) {
+        const size_t row = variants * repeat.allele[i];
+        for (size_t j = 0; j < n; ++j) {
+          const size_t gt = row + repeat.allele[j];
+          update_streaming_log_sum_exp(scores[i*n+j], maxima[gt], total[gt]);
+        }
+      }
+      for (size_t gt = 0; gt < total.size(); ++gt)
+        total[gt] = finish_streaming_log_sum_exp(maxima[gt], total[gt]);
+    }
+  }
+  assert(end == num_reads_);
+  total_posterior_time_ += double(clock() - start) / CLOCKS_PER_SEC;
 }
 
 void SeqStutterGenotyper::calc_hap_aln_probs(std::vector<bool>& realign_to_haplotype){
@@ -536,7 +597,7 @@ void SeqStutterGenotyper::calc_hap_aln_probs(std::vector<bool>& realign_to_haplo
     }
 
     seed_positions_[i] = pool_seed_positions[pool_index_[i]];
-    double* src_ptr = log_pool_aln_probs + num_alleles_*pool_index_[i];
+    double* src_ptr = log_pool_aln_probs + size_t(num_alleles_)*pool_index_[i];
     for (unsigned int j = 0; j < num_alleles_; ++j, ++log_aln_ptr, ++src_ptr)
       if (realign_to_haplotype[j])
 	*log_aln_ptr = *src_ptr;
@@ -636,7 +697,7 @@ bool SeqStutterGenotyper::genotype(int max_total_haplotypes, int max_flank_haplo
   std::vector<bool> realign_to_haplotype(num_alleles_, true);
   assert(realign_to_haplotype.size() == haplotype_->num_combs());
   calc_hap_aln_probs(realign_to_haplotype);
-  calc_log_sample_posteriors();
+  score_samples();
 
   if (ref_vcf_ == NULL){
     // Look for additional alleles in stutter artifacts and align to them (if necessary)
@@ -795,7 +856,11 @@ void SeqStutterGenotyper::debug_sample(int sample_index, std::ostream& logger){
   }
 
   std::cerr << std::endl << "SAMPLE LL's:" << std::endl;
-  double* sample_LL_ptr = log_sample_posteriors_ + num_alleles_*num_alleles_*sample_index;
+  // Debugging can reconstruct this sample without keeping all diplotypes.
+  const auto bounds = std::equal_range(sample_label_, sample_label_ + num_reads_, sample_index);
+  std::vector<double> scores(size_t(num_alleles_)*num_alleles_);
+  score_sample(bounds.first-sample_label_, bounds.second-sample_label_, scores);
+  double* sample_LL_ptr = scores.data();
   for (int index_1 = 0; index_1 < num_alleles_; ++index_1)
     for (int index_2 = 0; index_2 < num_alleles_; ++index_2, ++sample_LL_ptr)
       std::cerr << index_1 << " " << index_2 << " " << *sample_LL_ptr << "(" << exp(*sample_LL_ptr) << ")" << std::endl;
@@ -1055,10 +1120,9 @@ void SeqStutterGenotyper::write_vcf_record(const std::vector<std::string>& sampl
   std::vector<double> hap_log_phased_posteriors, hap_log_unphased_posteriors;
   std::vector< std::vector<double> > gls, phased_gls;
   std::vector< std::vector<int> > pls;
-  std::vector<int> hap_to_allele;
-  haps_to_alleles(hap_block_index, hap_to_allele);
-  int num_variants = haplotype_->get_block(hap_block_index)->num_options();
-  extract_genotypes_and_likelihoods(num_variants, hap_to_allele, haplotypes, gts, log_phased_posteriors, log_unphased_posteriors,
+  const auto& repeat = repeats_[hap_block_index];
+  const auto& hap_to_allele = repeat.allele;
+  extract_genotypes_and_likelihoods(repeat, haplotypes, gts, log_phased_posteriors, log_unphased_posteriors,
 				    hap_log_phased_posteriors, hap_log_unphased_posteriors,
 				    true, gls, gl_diffs, (OUTPUT_PLS == 1), pls, (OUTPUT_PHASED_GLS == 1), phased_gls);
 
