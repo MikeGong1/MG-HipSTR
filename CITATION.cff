@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Please cite this software and the original papers listed in the README."
+type: software
+title: "MGHipSTR"
+authors:
+  - name: "MikeGong1"
+repository-code: "https://github.com/MikeGong1/MGHipSTR"
+commit: "c558335fa3287aa2a06784253dd0844d9b9f5b27"
+url: "https://github.com/MikeGong1/MGHipSTR/tree/c558335fa3287aa2a06784253dd0844d9b9f5b27"
