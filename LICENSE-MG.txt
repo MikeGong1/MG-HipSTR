@@ -1,4 +1,4 @@
-Scope for MGHipSTR
+Scope for MG-HipSTR
 
 This license applies only to independently written MG documentation and benchmark commentary. The program remains under GNU GPL v2.
 

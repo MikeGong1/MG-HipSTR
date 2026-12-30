@@ -1,4 +1,4 @@
-# MGHipSTR
+# MG-HipSTR
 
 Optimize read decoding, alignment and stutter calculations
 

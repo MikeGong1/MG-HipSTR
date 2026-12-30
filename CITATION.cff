@@ -4,9 +4,9 @@ message: |
   Willems et al. Genome-wide profiling of heritable and de novo STR variations. Nature Methods, 2017.
   https://doi.org/10.1038/nmeth.4267
 type: software
-title: "MGHipSTR"
+title: "MG-HipSTR"
 authors:
   - name: "MikeGong1"
-repository-code: "https://github.com/MikeGong1/MGHipSTR"
-commit: "c558335fa3287aa2a06784253dd0844d9b9f5b27"
-url: "https://github.com/MikeGong1/MGHipSTR/tree/c558335fa3287aa2a06784253dd0844d9b9f5b27"
+repository-code: "https://github.com/MikeGong1/MG-HipSTR"
+version: "1.0.0"
+url: "https://github.com/MikeGong1/MG-HipSTR/releases/tag/v1.0.0"
